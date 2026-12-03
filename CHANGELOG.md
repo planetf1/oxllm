@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.37] - 2026-12-03
+
 ### Fixed
 - **Request bodies keep their JSON key order**: proxied bodies were
   re-serialised with every object's keys alphabetised. For `/v1/systemone`
