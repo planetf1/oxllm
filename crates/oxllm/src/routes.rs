@@ -2873,6 +2873,22 @@ fn with_provider_auth(
 mod tests {
     use super::*;
 
+    /// `proxy_request` parses the body into a `Value`, rewrites `model` and
+    /// re-serialises it. Without serde_json's `preserve_order` feature every
+    /// object comes back alphabetised, which reorders a systemone question's
+    /// criteria (its option order) and shifts the decision probabilities.
+    #[test]
+    fn test_body_rewrite_preserves_key_order() {
+        let body = br#"{"model":"alias","state":{"prompt":"p"},"questions":{"tier":{"type":"choice","criteria":{"easy":"a","standard":"b","complex":"c"}}}}"#;
+        let mut payload: Value = serde_json::from_slice(body).unwrap();
+        payload["model"] = Value::String("upstream".to_string());
+        let out = String::from_utf8(serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(
+            out,
+            r#"{"model":"upstream","state":{"prompt":"p"},"questions":{"tier":{"type":"choice","criteria":{"easy":"a","standard":"b","complex":"c"}}}}"#
+        );
+    }
+
     #[test]
     fn test_parse_usage_openai_shapes() {
         let chat = serde_json::json!({"usage": {"prompt_tokens": 3, "completion_tokens": 4}});
