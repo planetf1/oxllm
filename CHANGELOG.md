@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Request bodies keep their JSON key order**: proxied bodies were
+  re-serialised with every object's keys alphabetised. For `/v1/systemone`
+  this reordered a question's criteria, which is the option order the
+  decision model sees, and shifted the returned probabilities. Bodies now
+  reach the upstream with keys in the order the client sent them.
+- Bump `pin-project-lite` to 0.2.19.
+
 ## [0.1.36] - 2026-11-24
 
 ### Added
