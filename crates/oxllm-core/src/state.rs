@@ -553,7 +553,10 @@ impl Histogram {
         (count > 0).then(|| self.sum.load(Ordering::Relaxed) as f64 / count as f64)
     }
 
-    /// Nearest-rank percentile, reported as the bucket's upper bound.
+    /// Nearest-rank percentile, reported as the bucket's upper bound: the
+    /// value has bucket resolution (about 1.6x steps, see
+    /// `BUCKET_BOUNDS_MS`), not exact milliseconds. A sample on a boundary
+    /// belongs to that bucket; the overflow bucket reports `u64::MAX`.
     pub fn percentile(&self, p: f64) -> Option<u64> {
         let total = self.count();
         if total == 0 {
@@ -1315,6 +1318,52 @@ mod tests {
         assert_eq!(h.percentile(100.0), Some(1)); // <=1ms bucket
         h.record(u64::MAX);
         assert_eq!(h.percentile(100.0), Some(u64::MAX)); // overflow bucket
+    }
+
+    /// Pins the nearest-rank semantics and the resolution: a percentile is
+    /// the UPPER BOUND of the bucket the ranked sample landed in, not the
+    /// sample's own value, so /status consumers must not read it as exact
+    /// milliseconds. Bucket bounds near here: ... 55, 89, 144, 233 ...
+    #[test]
+    fn test_histogram_percentile_is_bucket_upper_bound_nearest_rank() {
+        // Empty: no percentile at all.
+        let empty = Histogram::default();
+        assert_eq!(empty.percentile(50.0), None);
+        assert_eq!(empty.mean(), None);
+
+        // Single sample: every percentile is its bucket's upper bound, and
+        // the mean is exact. 100 ms sits in the (89, 144] bucket.
+        let single = Histogram::default();
+        single.record(100);
+        for p in [0.0, 50.0, 95.0, 100.0] {
+            assert_eq!(single.percentile(p), Some(144), "p{p} of one 100 ms sample");
+        }
+        assert_eq!(single.mean(), Some(100.0), "the mean stays exact");
+
+        // A sample exactly on a boundary belongs to that bucket (`ms <=
+        // bound`); one millisecond past it falls into the next.
+        let on_edge = Histogram::default();
+        on_edge.record(89);
+        assert_eq!(on_edge.percentile(100.0), Some(89));
+        let past_edge = Histogram::default();
+        past_edge.record(90);
+        assert_eq!(past_edge.percentile(100.0), Some(144));
+
+        // Nearest rank: with ten samples, p90 is the 9th ranked sample and
+        // p95 the 10th. Nine fast samples and one slow one separate them.
+        let ranked = Histogram::default();
+        for _ in 0..9 {
+            ranked.record(1);
+        }
+        ranked.record(900);
+        assert_eq!(ranked.percentile(90.0), Some(1), "rank ceil(0.9*10) = 9");
+        assert_eq!(
+            ranked.percentile(95.0),
+            Some(987),
+            "rank ceil(0.95*10) = 10"
+        );
+        // p0 clamps to rank 1 rather than rank 0.
+        assert_eq!(ranked.percentile(0.0), Some(1));
     }
 
     #[test]

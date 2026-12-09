@@ -582,7 +582,13 @@ Existing machinery only.
    so operators do not need an OTel backend to see them. Counts live in
    the runtime and reset when the config reloads; the OTel counters below do
    not. The `oxllm status` text view does not render `decision_stats` yet
-   (JSON only).
+   (JSON only). **Resolution:** `judge_mean_ms` is exact, but `judge_p50_ms`
+   and `judge_p95_ms` (like the route `latency_p*_ms` fields) are nearest-rank
+   percentiles reported as the *upper bound of the histogram bucket* the
+   ranked sample fell in. Buckets step by about 1.6x (1, 2, 3, 5, 8, 13 ...
+   987, 1597 ms ...), so a 100 ms judge reads as 144; treat them as "at
+   most", not as exact milliseconds. A follow-up could add interpolation or
+   finer buckets if sub-bucket precision is ever needed.
 4. **OTel.** One new `TelemetryEvent::RecordDecision { name, outcome, reason,
    judge_duration, request_id, trace_id, parent_span_id }`; the worker adds a
    counter `llm_proxy.decision.outcomes` (attributes `decision`, `outcome`,
@@ -680,7 +686,19 @@ not by reading the code:
   one of the two client families, so prefer pools of one format per router.
 - **Chained routers work for outcomes, not for the fallback.** A non-fallback
   outcome may point at another decision model (the inner router runs its own
-  judge and its own coverage check), up to three decision models deep. The
+  judge and its own coverage check), up to three decision models deep.
+  How a nested outcome is checked and reported: at request time the outer
+  hop skips its per-format coverage check for a decision target, because the
+  inner hop checks its own outcomes and fallback, so a request whose inner
+  router cannot serve its format falls to the *inner* fallback and fails
+  with the inner router's 400 when that fallback lacks the format too, even
+  if the outer fallback could have served it. At load time and in `/status`
+  the check recurses into the inner router and names it
+  (`complex -> inner docs (prose): no anthropic provider`); the load warning
+  says the request degrades to the inner router's fallback. The request
+  record and `oxllm tail` show only the first hop's decision, so an inner
+  hop's `judge_timeout` or `outcome_unavailable` appears in the inner
+  route's `decision_stats` and in OTel, not on the request line. The
   fallback cannot be a decision model, so chaining routers cannot
   express "tier first, then a docs check on the standard tier" when
   `standard` is also the fallback. The single-hop alternative is one flat

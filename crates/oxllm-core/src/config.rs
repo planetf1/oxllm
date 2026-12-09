@@ -831,14 +831,23 @@ impl Config {
                         .any(|p| p.name == leaf.provider && p.enabled && p.api == api)
                 });
                 if !covered {
+                    // A nested gap degrades to the INNER router's fallback
+                    // (the inner hop runs its own coverage check); a
+                    // top-level gap degrades to this router's own.
+                    let whose = if prefix.is_some() {
+                        "the inner router's fallback outcome"
+                    } else {
+                        "the fallback outcome"
+                    };
                     warnings.push(format!(
                         "decision '{}' outcome '{}' (virtual model '{}') has no \
                          enabled provider with api = \"{}\"; requests on that format \
-                         degrade to the fallback outcome",
+                         degrade to {}",
                         decision,
                         label,
                         vm,
-                        api.as_str()
+                        api.as_str(),
+                        whose
                     ));
                 }
             }
@@ -2327,6 +2336,10 @@ standard = "Ordinary work"
         assert!(
             !warnings.contains("outcome 'complex' "),
             "the decision model itself is not a leaf: {warnings}"
+        );
+        assert!(
+            warnings.contains("the inner router's fallback outcome"),
+            "a nested gap must say whose fallback it degrades to: {warnings}"
         );
 
         // The recursion is guarded: a cyclic chain (which validation

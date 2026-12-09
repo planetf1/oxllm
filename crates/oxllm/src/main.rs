@@ -11230,4 +11230,182 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             );
         }
     }
+
+    /// The streaming hand-off moves the probe permits into a spawned task as
+    /// a plain tuple. A runtime shutdown cancels that task at whichever await
+    /// it is parked on; with the guard built only after the stream loop the
+    /// permits stayed claimed forever (the half-open circuit then skips the
+    /// provider until restart). The proxy runs on its own runtime here, the
+    /// upstream stalls after its headers and first chunk so the task is
+    /// parked in the stream loop, and shutting that runtime down must release
+    /// both permits.
+    #[tokio::test]
+    async fn test_probe_permits_released_when_stream_task_is_cancelled() {
+        use tokio::io::AsyncWriteExt;
+        // An SSE upstream: headers and one chunk, then silence.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut stream, _)) = upstream.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                          Transfer-Encoding: chunked\r\n\r\n8\r\ndata: hi\r\n",
+                    )
+                    .await;
+                let _ = stream.flush().await;
+                held.push(stream);
+            }
+        });
+
+        let provider = ProviderState {
+            name: "streamer".to_string(),
+            base_url: Url::parse(&format!("http://{}/v1/", upstream_addr)).unwrap(),
+            api_key: "k".to_string(),
+            models: vec!["m".to_string()],
+            upstream_timeout_secs: None,
+            cost_per_mtok: None,
+            api: Default::default(),
+            tuning: Default::default(),
+            circuit: Arc::new(RwLock::new(CircuitState::Closed)),
+            consecutive_failures: Arc::new(RwLock::new(0)),
+            rate_limited_until: Arc::new(RwLock::new(None)),
+            last_attempt_time: Arc::new(RwLock::new(None)),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+            manual_disabled: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            successes: AtomicU64::new(0),
+            tokens_input: AtomicU64::new(0),
+            tokens_output: AtomicU64::new(0),
+            model_stats: Arc::new(ModelStats::default()),
+            model_health: Default::default(),
+        };
+        let provider_probe = provider.probe_in_flight.clone();
+        let model_health = provider.model_health.get("m");
+        *provider.circuit.write().await = CircuitState::HalfOpen;
+        *model_health.circuit.write().await = CircuitState::HalfOpen;
+
+        let mut vms = std::collections::HashMap::new();
+        vms.insert(
+            "m".to_string(),
+            vec![VirtualModelTarget {
+                provider: "streamer".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        let app_state = Arc::new(AppState {
+            providers: vec![provider],
+            virtual_models: vms,
+            aliases: Default::default(),
+            default_model: None,
+            circuit: CircuitConfig::default(),
+            route_stats: Arc::new(ModelStats::default()),
+            policies: std::collections::HashMap::new(),
+            routing_calls: AtomicU64::new(0),
+            api_keys: Vec::new(),
+            session_affinity: Arc::new(SessionAffinity::new(
+                std::time::Duration::from_secs(900),
+                1024,
+            )),
+            session_affinity_header: oxllm_core::state::DEFAULT_SESSION_HEADER.to_string(),
+            response_affinity: Default::default(),
+            decisions: Default::default(),
+            decision_memory: Default::default(),
+            server: test_server_config(),
+            reload_health: Default::default(),
+            request_log: Default::default(),
+            http_client: reqwest::Client::builder().build().unwrap(),
+            upstream_timeout_secs: 30,
+        });
+
+        // The proxy runs on its own runtime so the test can shut it down.
+        let proxy_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let proxy_addr = std_listener.local_addr().unwrap();
+        let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
+        let (ttx, _trx) = tokio::sync::mpsc::channel(1024);
+        let rs = ReloadableState {
+            app_state: wr,
+            telemetry: TelemetryClient::new(ttx),
+            start_time: Instant::now(),
+            reloader: Reloader {
+                sender: _ws,
+                config_path: PathBuf::from("."),
+            },
+        };
+        proxy_rt.spawn(async move {
+            let listener = TcpListener::from_std(std_listener).unwrap();
+            let router = axum::Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    axum::routing::post(routes::create_chat_completions),
+                )
+                .layer(middleware::from_fn(add_request_id))
+                .with_state(rs);
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let res = client
+            .post(format!("http://{}/v1/chat/completions", proxy_addr))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "model": "m",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "streaming headers must arrive");
+
+        // Positive control: the stream task is parked mid-stream and still
+        // holds both probe permits.
+        assert!(
+            provider_probe.load(std::sync::atomic::Ordering::SeqCst)
+                && model_health
+                    .probe_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            "both permits must be held while the stream is in flight"
+        );
+
+        // Runtime shutdown cancels the stream task at its await point; the
+        // guard built at the top of the task must release the permits.
+        proxy_rt.shutdown_background();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if !provider_probe.load(std::sync::atomic::Ordering::SeqCst)
+                && !model_health
+                    .probe_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a cancelled stream task stranded its probe permits \
+                 (provider: {}, model: {})",
+                provider_probe.load(std::sync::atomic::Ordering::SeqCst),
+                model_health
+                    .probe_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        drop(res);
+    }
 }

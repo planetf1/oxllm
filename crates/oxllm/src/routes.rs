@@ -250,7 +250,10 @@ pub async fn get_status(
         outcomes: std::collections::BTreeMap<String, u64>,
         /// Requests per decision reason (zero-count reasons omitted).
         reasons: std::collections::BTreeMap<String, u64>,
-        /// Judge round trips measured, and their latency.
+        /// Judge round trips measured, and their latency. The mean is
+        /// exact; the percentiles are the upper bound of the histogram
+        /// bucket the ranked sample fell in (about 1.6x steps), so read them
+        /// as "at most", not exact milliseconds.
         judge_count: u64,
         judge_mean_ms: Option<f64>,
         judge_p50_ms: Option<u64>,
@@ -2512,6 +2515,26 @@ fn stream_upstream_body(
         tokio::sync::mpsc::channel::<Result<Bytes, Box<dyn std::error::Error + Send + Sync>>>(32);
 
     tokio::spawn(async move {
+        // Guard the probe permits before the first await in the task. They
+        // travel here as a plain tuple, and everything below suspends (the
+        // stream reads, each `tx.send`, the circuit reads in the feedback):
+        // a runtime shutdown cancelling the task at any of those points
+        // would otherwise strand a half-open circuit's probe slot. The
+        // provider is looked up in the request's own `app_state` snapshot,
+        // so it is always present; the else-branch is an error log, not a
+        // silent drop, because nothing can be released without it.
+        let provider_state = app_state.providers.iter().find(|p| p.name == provider_name);
+        let mut held = provider_state
+            .map(|provider| ProbeGuard::new(provider, Some(model_name.as_str()), held));
+        if provider_state.is_none() {
+            error!(
+                request_id = %request_id,
+                "provider '{}' missing from the request's own state snapshot; \
+                 its probe permits cannot be released",
+                provider_name
+            );
+        }
+
         let mut reqwest_stream = res.bytes_stream();
         let mut stream_success = true;
         let mut usage_scan = SseUsageScanner::default();
@@ -2547,21 +2570,19 @@ fn stream_upstream_body(
             app_state.response_affinity.pin(id, &provider_name);
         }
 
-        // Deferred circuit-breaker feedback after stream completes
-        if let Some(provider_state) = app_state.providers.iter().find(|p| p.name == provider_name) {
+        // Deferred circuit-breaker feedback after stream completes. The
+        // guard built at the top of the task is handed to feedback_entry,
+        // which disarms each scope only after its release.
+        if let (Some(provider_state), Some(held)) = (provider_state, held.as_mut()) {
             let strategy = AdaptivePriorityStrategy {
                 circuit: app_state.circuit,
             };
-            // Guard first: the permits travelled here as a plain tuple, and
-            // the circuit read below is an await point. A runtime shutdown
-            // dropping the task there would otherwise strand them.
-            let mut held = ProbeGuard::new(provider_state, Some(model_name.as_str()), held);
             let before = *provider_state.circuit.read().await;
             strategy
                 .feedback_entry(
                     provider_state,
                     &model_name,
-                    &mut held,
+                    held,
                     if stream_success {
                         Outcome::Success
                     } else {
@@ -2638,7 +2659,9 @@ fn stream_upstream_body(
             ts_ms: unix_millis(),
             endpoint: operation.to_string(),
             route: route_name,
-            model: model_name,
+            // Cloned: the probe guard created at the top of the task still
+            // borrows `model_name`.
+            model: model_name.clone(),
             provider: provider_name,
             status: if stream_success { status_code } else { 0 },
             attempts,
