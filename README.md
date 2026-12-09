@@ -538,6 +538,109 @@ sampled, and unmeasured providers sort first so a newly added one is tried
 immediately rather than starved. Health checks (circuit breaker, rate limits,
 manual overrides) apply before ordering in all cases.
 
+### Decision Routing (`policy = "decision"`)
+
+A decision virtual model classifies each new user turn with a decision model
+(served through `/v1/systemone`) and routes the request to the virtual model
+mapped to the winning outcome. Clients with no router of their own can then
+send `model = "auto"` and get a pool chosen per request. Each outcome is an
+ordinary virtual model, so it keeps its own policy and failover. Outcome
+pools that mix wire formats are handled: an outcome with no provider for the
+requesting client's format degrades to the fallback outcome (reason
+`outcome_unavailable` in the request log), the gap is warned about at load
+time and shown in `/status`, and any number of named decision routers can
+coexist (`auto`, `docs`, ...), each with its own question and outcome chains.
+Full design and failure modes:
+[docs/decision-routing.md](docs/decision-routing.md).
+
+The `judge` key names a virtual model, not a URL: it needs its own
+`[[providers]]` entry and a `[virtual_models]` entry, so a complete setup is
+three blocks before the `[decision.<name>]` table. That is what buys the
+judge real failover and circuit breaking — a dead judge instance fails over
+to the next pool entry like any other route, rather than taking the whole
+policy down.
+
+```toml
+[policies]
+auto = "decision"
+
+[virtual_models]
+judge    = [{ provider = "decision-host", model = "decision-model" }]
+easy     = [{ provider = "small-host", model = "small-model" }]
+standard = [{ provider = "mid-host",   model = "mid-model" }]
+complex  = [{ provider = "big-host",   model = "big-model" }]
+auto     = []                  # a decision model has no targets of its own
+
+[decision.auto]
+judge      = "judge"           # virtual model that serves /v1/systemone
+fallback   = "standard"        # used whenever the judge cannot decide
+timeout_ms = 1500              # judge budget; exceeding it degrades
+
+[decision.auto.outcomes]       # outcome name -> virtual model
+easy     = "easy"
+standard = "standard"
+complex  = "complex"
+
+[decision.auto.min_probability]   # optional: a weak "complex" goes to fallback
+complex = 0.6
+
+[decision.auto.question]
+instructions = "Classify the software-engineering request in `prompt`."
+[decision.auto.question.criteria]  # ORDER IS LOAD-BEARING
+easy     = "Factual Q&A, lookups, trivial one-line edits, status checks"
+standard = "Ordinary features, fixes, reviews, bounded refactors"
+complex  = "Design decisions, cross-cutting changes, hard debugging, architecture"
+```
+
+Optional keys: `max_chars`, `context_tags` (default `context`,
+`system-reminder`, `memory`: injected blocks stripped before judging, matched
+pairs only), `tie_break`, `hysteresis_margin` (default 0.2), `temperature`
+(0 to 2, sent to the judge; absent sends none).
+
+Any number of decision models can coexist, each with its own question,
+outcomes and judge; `[aliases]` and `server.default_model` can point clients
+at any of them.
+
+Behaviour, and what to know before relying on it:
+
+- **Only new user turns are classified.** Tool-result continuations reuse the
+  session's outcome. A judge failure, timeout, busy slot or unusable answer
+  degrades to `fallback`; the request itself never fails because of the judge.
+- **Sessions stick** to their outcome until a challenger beats it by
+  `hysteresis_margin`, because a switch re-bills the upstream prompt cache.
+- **Give the judge its own provider entry with a short
+  `upstream_timeout_secs`.** A judge shared with slow chat models inherits
+  their timeout, so a hung judge stalls every new turn for that long (oxllm
+  warns at load). A judge that answers just after `timeout_ms` keeps its
+  circuit closed and degrades every turn; watch the judge latency metrics.
+- **Every outcome pool should speak the client's wire format.** oxllm does
+  not translate between OpenAI and Anthropic formats, so a client on
+  `/v1/chat/completions` can only be served by outcomes whose pools hold
+  `api = "openai"` providers, and a `/v1/messages` client only `api =
+  "anthropic"` ones. A decision that lands on a pool with no matching
+  provider degrades to the fallback outcome for that request (reason
+  `outcome_unavailable` in the request log), warns at load time, and lists
+  the gap as `outcome_gaps` on the route in `/status`. The request only
+  fails, with a 400 naming both outcomes and the format, when the fallback
+  also lacks the format. Prefer one format per router: mixed-format tiers
+  work, but every degraded request is served by the fallback tier, not the
+  one the judge chose.
+- **One question per router.** The judge answers a single choice question, so
+  combined axes (difficulty plus "is this documentation?") must be one flat
+  question, or chained routers (one extra judge call per level). A chained
+  router cannot be the `fallback` target: the degraded path must terminate.
+- **The judge sees only the current message** (stripped of injected context),
+  not the previous message or the session's current outcome, so thresholds
+  tuned against a judge that receives them do not transfer: calibrate against
+  your own traffic.
+- Observability: `/status` shows, on the decision route, per-outcome and
+  per-reason request counts and judge latency (`decision_stats`: count, mean,
+  p50, p95), next to `outcome_gaps`; the counts reset when the config reloads.
+  The same data also goes out as OTel metrics (`llm_proxy.decision.*`, which
+  persist across reloads). Request records carry a `decision` field
+  (`oxllm tail` shows `auto->complex (judged)`), and a `/status` problem
+  appears after repeated judge failures.
+
 ### Model Aliases
 
 Point unmodified OpenAI clients at oxllm without editing their model lists:

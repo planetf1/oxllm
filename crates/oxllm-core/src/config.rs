@@ -186,6 +186,97 @@ pub enum PolicyConfig {
     /// Lowest cost per 1M output tokens first; latency breaks ties. Providers
     /// without a configured cost are treated as free.
     Cheapest,
+    /// Classify the request with a decision model (System One) and route to
+    /// the virtual model mapped to the winning outcome. The per-model
+    /// payload lives in the `[decision.<name>]` table.
+    Decision,
+}
+
+/// The classification question sent to the decision model. Typed (not a raw
+/// map) so `deny_unknown_fields` catches typos, while `criteria` stays a
+/// `serde_json::Map`: key order is load-bearing for the decision, and the
+/// workspace builds serde_json with `preserve_order` to keep it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionQuestion {
+    /// Instruction line for the judge.
+    pub instructions: String,
+    /// Outcome name -> description. Order is load-bearing: never re-serialise
+    /// through a sorted map.
+    pub criteria: serde_json::Map<String, serde_json::Value>,
+}
+
+fn default_decision_timeout_ms() -> u64 {
+    1500
+}
+
+fn default_decision_max_chars() -> usize {
+    8000
+}
+
+fn default_decision_context_tags() -> Vec<String> {
+    [
+        "context".to_string(),
+        "system-reminder".to_string(),
+        "memory".to_string(),
+    ]
+    .to_vec()
+}
+
+fn default_decision_hysteresis_margin() -> f64 {
+    0.2
+}
+
+/// Per-virtual-model payload for `policy = "decision"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionConfig {
+    /// Virtual model whose provider pool serves the /v1/systemone judge
+    /// call. Must not itself be a decision virtual model.
+    pub judge: String,
+    /// Outcome used whenever the judge cannot decide: the uncertainty
+    /// bucket. Must be one of `outcomes` and must not be a decision model.
+    pub fallback: String,
+    /// Outcome name -> virtual model.
+    pub outcomes: HashMap<String, String>,
+    /// The classification question. Its `criteria` keys must be exactly the
+    /// `outcomes` keys.
+    pub question: DecisionQuestion,
+    /// Judge budget per decision hop. Sub-second, hence milliseconds
+    /// against the repo's `_secs` convention.
+    #[serde(default = "default_decision_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Cap on the user text sent to the judge (Unicode scalar values; head
+    /// and tail kept when truncated).
+    #[serde(default = "default_decision_max_chars")]
+    pub max_chars: usize,
+    /// XML tag names whose matched pairs are stripped from the judged text
+    /// (injected context blocks: memories, reminders).
+    #[serde(default = "default_decision_context_tags")]
+    pub context_tags: Vec<String>,
+    /// Tie-break preference among tied outcomes. Defaults to the fallback
+    /// outcome first, then criteria order. Must be a duplicate-free subset
+    /// of the outcome names.
+    #[serde(default)]
+    pub tie_break: Vec<String>,
+    /// A challenger outcome must beat the incumbent by this probability
+    /// margin before a session switches (prompt-cache switch cost). `0`
+    /// disables. Size scaling is deferred; the reserved
+    /// `[decision.<n>.hysteresis]` table is rejected as unsupported.
+    #[serde(default = "default_decision_hysteresis_margin")]
+    pub hysteresis_margin: f64,
+    /// Sampling temperature sent with the judge request (top-level
+    /// `temperature`, as llama.cpp and vLLM accept on /v1/systemone).
+    /// The judge's probability peakedness decides whether high
+    /// `min_probability` bars are reachable; this tunes it without a
+    /// provider-level setting that would also affect chat traffic.
+    /// Absent means no field is sent.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// Per-outcome bars: a winning outcome below its bar degrades to the
+    /// fallback. Keys must be outcome names.
+    #[serde(default)]
+    pub min_probability: HashMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +291,15 @@ pub struct Config {
     /// ```
     #[serde(default)]
     pub policies: HashMap<String, PolicyConfig>,
+    /// Per-virtual-model payload for `policy = "decision"`, e.g.
+    /// ```toml
+    /// [policies]
+    /// auto = "decision"
+    /// [decision.auto]
+    /// judge = "judge"
+    /// ```
+    #[serde(default)]
+    pub decision: HashMap<String, DecisionConfig>,
     /// Client-facing model name aliases, e.g.
     /// ```toml
     /// [aliases]
@@ -237,11 +337,26 @@ impl Config {
             ));
         }
 
+        // 1b. Decision tables first: their errors are more actionable than
+        // the generic "no targets" the empty decision entry would hit.
+        self.check_decision_config()?;
+        for warning in self.decision_coverage_warnings() {
+            tracing::warn!("{warning}");
+        }
+
         // 2. Validate that virtual models target existing, enabled providers
         for (vm_name, targets) in &self.virtual_models {
-            if targets.is_empty() {
+            let is_decision = self.policies.get(vm_name) == Some(&PolicyConfig::Decision);
+            if targets.is_empty() && !is_decision {
                 return Err(OxllmError::ConfigLoad(format!(
                     "Virtual model '{}' has no targets configured",
+                    vm_name
+                )));
+            }
+            if !targets.is_empty() && is_decision {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision virtual model '{}' has provider targets; they would \
+                     never be used. Remove them, or drop the decision policy",
                     vm_name
                 )));
             }
@@ -368,6 +483,9 @@ impl Config {
 /// Maximum nesting of virtual-model references (a -> b -> c is depth 3).
 pub const MAX_VIRTUAL_MODEL_DEPTH: usize = 16;
 
+/// Most decision virtual models one request may traverse, counting nodes.
+pub const MAX_DECISION_DEPTH: usize = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mark {
     InProgress,
@@ -375,6 +493,412 @@ enum Mark {
 }
 
 impl Config {
+    /// Cross-checks every `[decision.<name>]` table against the policies,
+    /// virtual models, providers and the other decision tables: pairing,
+    /// defined targets, key-set agreement, numeric ranges, judge pool
+    /// usability, decision-chain depth and `virtual =` splicing.
+    pub fn check_decision_config(&self) -> Result<()> {
+        let is_decision = |name: &str| self.policies.get(name) == Some(&PolicyConfig::Decision);
+        let require_vm = |name: &str, what: &str| -> Result<()> {
+            if !self.virtual_models.contains_key(name) {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "{} '{}' is not a defined virtual model (aliases are not \
+                     resolved here)",
+                    what, name
+                )));
+            }
+            Ok(())
+        };
+
+        // Policy <-> table pairing, in both directions.
+        for (name, policy) in &self.policies {
+            if *policy == PolicyConfig::Decision && !self.decision.contains_key(name) {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "policies.{} = \"decision\" requires a [decision.{}] table",
+                    name, name
+                )));
+            }
+        }
+        let mut names: Vec<&String> = self.decision.keys().collect();
+        names.sort_unstable();
+        for name in &names {
+            let cfg = &self.decision[*name];
+            if !is_decision(name) {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "[decision.{}] requires policies.{} = \"decision\"",
+                    name, name
+                )));
+            }
+            match self.virtual_models.get(*name) {
+                None => {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision virtual model '{}' needs an (empty) entry under \
+                         [virtual_models]: add `{} = []`",
+                        name, name
+                    )));
+                },
+                Some(targets) if !targets.is_empty() => {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision virtual model '{}' has provider targets; they would \
+                         never be used",
+                        name
+                    )));
+                },
+                _ => {},
+            }
+
+            require_vm(&cfg.judge, "Decision judge")?;
+            if cfg.judge == **name {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision virtual model '{}' uses itself as the judge",
+                    name
+                )));
+            }
+            if is_decision(&cfg.judge) {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision judge '{}' must not itself be a decision virtual model",
+                    cfg.judge
+                )));
+            }
+            for (outcome, target) in &cfg.outcomes {
+                require_vm(target, &format!("Decision outcome '{}'", outcome))?;
+                if is_decision(target) {
+                    tracing::warn!(
+                        "Decision outcome '{}.{}' targets decision virtual model \
+                         '{}'; chat traffic can reach the judge pool through it",
+                        name,
+                        outcome,
+                        target
+                    );
+                }
+            }
+            let fallback_target = cfg.outcomes.get(&cfg.fallback).ok_or_else(|| {
+                OxllmError::ConfigLoad(format!(
+                    "Decision fallback '{}' is not one of the outcomes of '{}'",
+                    cfg.fallback, name
+                ))
+            })?;
+            if is_decision(fallback_target) {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision fallback '{}' of '{}' must not be a decision virtual \
+                     model: the degraded path must terminate",
+                    cfg.fallback, name
+                )));
+            }
+
+            // Criteria keys are exactly the outcome names, and every value a
+            // sane string.
+            let mut criteria: Vec<&String> = cfg.question.criteria.keys().collect();
+            criteria.sort_unstable();
+            let mut outcomes: Vec<&String> = cfg.outcomes.keys().collect();
+            outcomes.sort_unstable();
+            if criteria != outcomes {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision '{}' criteria keys and outcomes must match exactly; \
+                     got criteria [{}] and outcomes [{}]",
+                    name,
+                    criteria
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    outcomes
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            for (outcome, value) in &cfg.question.criteria {
+                let text = value.as_str().unwrap_or("");
+                if text.is_empty() || text.contains('<') || text.contains('>') {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision '{}' criteria '{}' must be a non-empty string \
+                         without '<' or '>'",
+                        name, outcome
+                    )));
+                }
+            }
+
+            // tie_break: duplicate-free subset of the outcome names.
+            let outcome_set: std::collections::HashSet<&String> = cfg.outcomes.keys().collect();
+            let mut seen = std::collections::HashSet::new();
+            for candidate in &cfg.tie_break {
+                if !outcome_set.contains(candidate) {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision '{}' tie_break entry '{}' is not an outcome",
+                        name, candidate
+                    )));
+                }
+                if !seen.insert(candidate) {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision '{}' tie_break contains '{}' twice",
+                        name, candidate
+                    )));
+                }
+            }
+
+            for (outcome, bar) in &cfg.min_probability {
+                if !outcome_set.contains(outcome) {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision '{}' min_probability key '{}' is not an outcome",
+                        name, outcome
+                    )));
+                }
+                if !(0.0..=1.0).contains(bar) {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision '{}' min_probability for '{}' must be within [0,1]",
+                        name, outcome
+                    )));
+                }
+            }
+            if !(0.0..=1.0).contains(&cfg.hysteresis_margin) {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision '{}' hysteresis_margin must be within [0,1]",
+                    name
+                )));
+            }
+            if let Some(temperature) = cfg.temperature {
+                if !(0.0..=2.0).contains(&temperature) {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision '{}' temperature must be within [0,2]",
+                        name
+                    )));
+                }
+            }
+            if !(1..=10_000).contains(&cfg.timeout_ms) {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision '{}' timeout_ms must be within 1..=10000",
+                    name
+                )));
+            }
+            if cfg.max_chars == 0 || cfg.max_chars > 200_000 {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision '{}' max_chars must be within 1..=200000",
+                    name
+                )));
+            }
+            for tag in &cfg.context_tags {
+                if tag.is_empty()
+                    || tag.contains('<')
+                    || tag.contains('>')
+                    || tag.chars().any(char::is_whitespace)
+                {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision '{}' context_tags entries must be non-empty tag \
+                         names without '<', '>' or whitespace",
+                        name
+                    )));
+                }
+            }
+
+            // The judge pool must actually serve the systemone call.
+            let flattened = self.flatten_virtual_models()?;
+            let leaves = flattened.get(&cfg.judge).cloned().unwrap_or_default();
+            let mut usable = false;
+            let mut slowest_timeout = 0u64;
+            for leaf in &leaves {
+                if let Some(provider) = self.providers.iter().find(|p| p.name == leaf.provider) {
+                    if provider.enabled && provider.api == ApiFormat::Openai {
+                        usable = true;
+                        slowest_timeout = slowest_timeout.max(
+                            provider
+                                .upstream_timeout_secs
+                                .unwrap_or(self.server.upstream_timeout_secs),
+                        );
+                    }
+                }
+            }
+            if !usable {
+                return Err(OxllmError::ConfigLoad(format!(
+                    "Decision judge '{}' has no enabled provider with api = \"openai\"; \
+                     the systemone call needs one",
+                    cfg.judge
+                )));
+            }
+            // Effective-timeout formula: a judge is bounded by its reqwest
+            // per-request timeout (the slowest enabled OpenAI provider in
+            // its pool, in seconds), not by timeout_ms - the decision wait
+            // times out while the attempt keeps running. Warn when that
+            // bound is far above the decision budget: integer math, the
+            // threshold is 4 * timeout_ms / 1000 + 1 seconds.
+            if slowest_timeout > 4 * cfg.timeout_ms / 1000 + 1 {
+                tracing::warn!(
+                    "Decision judge '{}' effective upstream timeout ({}s) is far \
+                     above timeout_ms ({}ms): a hung judge stalls every new turn \
+                     for that long. Use a dedicated provider entry with a short \
+                     upstream_timeout_secs",
+                    cfg.judge,
+                    slowest_timeout,
+                    cfg.timeout_ms
+                );
+            }
+        }
+
+        // Decision chains: acyclic, at most MAX_DECISION_DEPTH decision models.
+        self.check_decision_chains()?;
+
+        // A decision virtual model has no static targets to splice.
+        for (vm_name, targets) in &self.virtual_models {
+            for target in targets {
+                if let Some(reference) = &target.virtual_ref {
+                    if is_decision(reference) {
+                        return Err(OxllmError::ConfigLoad(format!(
+                            "Virtual model '{}' references decision virtual model \
+                             '{}' with `virtual =`; a decision model has no static \
+                             targets to splice",
+                            vm_name, reference
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Per-format coverage of every outcome pool of every decision model:
+    /// one warning string per (decision, outcome, api) with no enabled
+    /// provider. Pure, so it is unit-testable; `validate` logs each entry
+    /// as a load-time warning. Not an error: a router may legitimately
+    /// serve only one client format (the request path degrades to the
+    /// fallback outcome with reason `outcome_unavailable`).
+    ///
+    /// An outcome that points at another decision model is followed into
+    /// the inner router's outcomes and the real leaves are reported, with
+    /// the inner router named (`complex -> inner docs (prose)`): skipping it
+    /// would hide exactly the nested gap an operator needs to see. A visited
+    /// set guards the recursion; validation already rejects cycles and caps
+    /// decision chains, so it is belt and braces.
+    pub fn decision_coverage_warnings(&self) -> Vec<String> {
+        let flattened = match self.flatten_virtual_models() {
+            Ok(f) => f,
+            Err(_) => return Vec::new(), // reported by the reference check
+        };
+        let mut warnings = Vec::new();
+        let mut names: Vec<&String> = self.decision.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            let mut visited = vec![name.clone()];
+            self.collect_coverage_warnings(
+                &flattened,
+                &self.decision[name],
+                None,
+                &mut visited,
+                &mut warnings,
+            );
+        }
+        warnings
+    }
+
+    /// `visited[0]` is the top-level decision model being reported; the rest
+    /// is the chain of nested routers followed to reach `cfg`.
+    fn collect_coverage_warnings(
+        &self,
+        flattened: &HashMap<String, Vec<VirtualModelTarget>>,
+        cfg: &DecisionConfig,
+        prefix: Option<&str>,
+        visited: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) {
+        let decision = visited[0].clone();
+        let mut outcomes: Vec<(&String, &String)> = cfg.outcomes.iter().collect();
+        outcomes.sort_unstable();
+        for (outcome, vm) in outcomes {
+            let label = match prefix {
+                None => outcome.clone(),
+                Some(p) => format!("{p} ({outcome})"),
+            };
+            if let Some(inner) = self.decision.get(vm) {
+                if !visited.contains(vm) {
+                    visited.push(vm.clone());
+                    let inner_prefix = format!("{label} -> inner {vm}");
+                    self.collect_coverage_warnings(
+                        flattened,
+                        inner,
+                        Some(&inner_prefix),
+                        visited,
+                        warnings,
+                    );
+                    visited.pop();
+                }
+                continue;
+            }
+            let leaves = flattened.get(vm).cloned().unwrap_or_default();
+            for api in [ApiFormat::Openai, ApiFormat::Anthropic] {
+                let covered = leaves.iter().any(|leaf| {
+                    self.providers
+                        .iter()
+                        .any(|p| p.name == leaf.provider && p.enabled && p.api == api)
+                });
+                if !covered {
+                    // A nested gap degrades to the INNER router's fallback
+                    // (the inner hop runs its own coverage check); a
+                    // top-level gap degrades to this router's own.
+                    let whose = if prefix.is_some() {
+                        "the inner router's fallback outcome"
+                    } else {
+                        "the fallback outcome"
+                    };
+                    warnings.push(format!(
+                        "decision '{}' outcome '{}' (virtual model '{}') has no \
+                         enabled provider with api = \"{}\"; requests on that format \
+                         degrade to {}",
+                        decision,
+                        label,
+                        vm,
+                        api.as_str(),
+                        whose
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Decision chains (`auto -> complex -> …` through outcome targets):
+    /// acyclic, and at most [`MAX_DECISION_DEPTH`] decision virtual models
+    /// deep. Counts decision *nodes*, so a chain of three decision models
+    /// passes and four rejects.
+    fn check_decision_chains(&self) -> Result<()> {
+        let mut roots: Vec<&String> = self.decision.keys().collect();
+        roots.sort_unstable();
+        for root in roots {
+            let mut path: Vec<&str> = Vec::new();
+            self.visit_decision_chain(root, &mut path)?;
+        }
+        Ok(())
+    }
+
+    fn visit_decision_chain<'a>(&'a self, name: &'a str, path: &mut Vec<&'a str>) -> Result<()> {
+        if let Some(start) = path.iter().position(|n| *n == name) {
+            let mut cycle: Vec<&str> = path[start..].to_vec();
+            cycle.push(name);
+            return Err(OxllmError::ConfigLoad(format!(
+                "Decision outcomes form a cycle: {}",
+                cycle.join(" -> ")
+            )));
+        }
+        let Some(cfg) = self.decision.get(name) else {
+            return Ok(());
+        };
+        if path.len() >= MAX_DECISION_DEPTH {
+            let mut chain: Vec<&str> = path.clone();
+            chain.push(name);
+            return Err(OxllmError::ConfigLoad(format!(
+                "Decision chain nests deeper than {} decision virtual models: {}",
+                MAX_DECISION_DEPTH,
+                chain.join(" -> ")
+            )));
+        }
+        path.push(name);
+        let mut targets: Vec<&String> = cfg.outcomes.values().collect();
+        targets.sort_unstable();
+        for target in targets {
+            self.visit_decision_chain(target, path)?;
+        }
+        path.pop();
+        Ok(())
+    }
+
     /// Rejects undefined references, cycles (naming the full path, e.g.
     /// `a -> b -> c -> a`) and nesting deeper than
     /// [`MAX_VIRTUAL_MODEL_DEPTH`]. Depth-first search with three-colour
@@ -1041,5 +1565,850 @@ otel_endpoint = "http://127.0.0.1:4318"
     fn test_flat_configs_flatten_to_themselves() {
         let c = nested_config(&[("a", &format!("{}, {}", leaf("p2"), leaf("p1")))]);
         assert_eq!(flat_names(&c, "a"), ["p2", "p1"]);
+    }
+
+    fn decision_config() -> Config {
+        let mut config = minimal_config();
+        config.virtual_models.insert(
+            "judge".to_string(),
+            vec![VirtualModelTarget {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        config.virtual_models.insert("auto".to_string(), Vec::new());
+        config
+            .policies
+            .insert("auto".to_string(), PolicyConfig::Decision);
+        let mut criteria = serde_json::Map::new();
+        for (k, v) in [
+            ("easy", "Factual Q&A"),
+            ("standard", "Ordinary work"),
+            ("complex", "Design decisions"),
+        ] {
+            criteria.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+        }
+        config.decision.insert(
+            "auto".to_string(),
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: "standard".to_string(),
+                outcomes: HashMap::from([
+                    ("easy".to_string(), "vm".to_string()),
+                    ("standard".to_string(), "vm".to_string()),
+                    ("complex".to_string(), "vm".to_string()),
+                ]),
+                question: DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                temperature: None,
+                min_probability: HashMap::new(),
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn test_decision_config_validates() {
+        decision_config().validate().unwrap();
+    }
+
+    #[test]
+    fn test_decision_criteria_order_survives_toml_parse() {
+        // Non-alphabetical criteria order must survive the TOML parse: the
+        // order is load-bearing for the judge's decision.
+        let toml_str = r#"
+[server]
+host = "127.0.0.1"
+port = 8080
+otel_endpoint = "http://127.0.0.1:4318"
+
+[[providers]]
+name = "p"
+enabled = true
+base_url = "http://127.0.0.1:9/v1/"
+api_key = "k"
+models = ["m"]
+
+[virtual_models]
+vm = [{ provider = "p", model = "m" }]
+judge = [{ provider = "p", model = "m" }]
+auto = []
+
+[policies]
+auto = "decision"
+
+[decision.auto]
+judge = "judge"
+fallback = "standard"
+
+[decision.auto.outcomes]
+standard = "vm"
+easy = "vm"
+complex = "vm"
+
+[decision.auto.question]
+instructions = "Classify."
+
+[decision.auto.question.criteria]
+standard = "Ordinary work"
+complex = "Design decisions"
+easy = "Factual Q&A"
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        config.validate().unwrap();
+        let runtime = crate::state::DecisionRuntime::from_config("auto", &config.decision["auto"]);
+        let body = crate::decision::judge_body(&runtime, "prompt");
+        let serialized = serde_json::to_string(&body).unwrap();
+        let criteria = &serialized[serialized.find("\"criteria\"").unwrap()..];
+        let standard = criteria.find("\"standard\"").unwrap();
+        let complex = criteria.find("\"complex\"").unwrap();
+        let easy = criteria.find("\"easy\"").unwrap();
+        assert!(
+            standard < complex && complex < easy,
+            "criteria order must be standard, complex, easy (neither sorted nor \
+             reverse-sorted); got: {serialized}"
+        );
+    }
+
+    #[test]
+    fn test_decision_question_rejects_unknown_fields() {
+        // `instructions` is intact and an extra key is present: only
+        // deny_unknown_fields can reject this.
+        let result: std::result::Result<DecisionQuestion, _> = toml::from_str(
+            r#"
+instructions = "Classify."
+extraneous = "typo"
+[criteria]
+easy = "a"
+"#,
+        );
+        assert!(result.is_err(), "an unknown field must fail loud");
+    }
+
+    #[test]
+    fn test_decision_config_rejects_unknown_fields() {
+        // The reserved `[decision.<n>.hysteresis]` table is rejected until
+        // size-scaled hysteresis is implemented.
+        let result: std::result::Result<DecisionConfig, _> = toml::from_str(
+            r#"
+judge = "judge"
+fallback = "easy"
+[outcomes]
+easy = "vm"
+[question]
+instructions = "Classify."
+[question.criteria]
+easy = "a"
+[hysteresis]
+margin = 0.3
+"#,
+        );
+        assert!(
+            result.is_err(),
+            "the reserved hysteresis table must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_missing_table() {
+        let mut config = decision_config();
+        config.decision.remove("auto");
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("[decision.auto]"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_table_without_policy() {
+        let mut config = decision_config();
+        config.policies.remove("auto");
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("\"decision\""), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_missing_empty_vm_entry() {
+        let mut config = decision_config();
+        config.virtual_models.remove("auto");
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("auto = []"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_targets_on_decision_vm() {
+        let mut config = decision_config();
+        config.virtual_models.insert(
+            "auto".to_string(),
+            vec![VirtualModelTarget {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("never be used"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_self_reference() {
+        let mut config = decision_config();
+        let cfg = config.decision.get_mut("auto").unwrap();
+        cfg.outcomes.insert("easy".to_string(), "auto".to_string());
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("cycle"), "got: {}", err);
+        assert!(err.to_string().contains("auto -> auto"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_three_node_cycle() {
+        let mut config = decision_config();
+        // auto -> mid (a second decision model) -> auto
+        config.virtual_models.insert("mid".to_string(), Vec::new());
+        config
+            .policies
+            .insert("mid".to_string(), PolicyConfig::Decision);
+        let mut criteria = serde_json::Map::new();
+        criteria.insert(
+            "go".to_string(),
+            serde_json::Value::String("back".to_string()),
+        );
+        criteria.insert(
+            "safe".to_string(),
+            serde_json::Value::String("stay put".to_string()),
+        );
+        config.decision.insert(
+            "mid".to_string(),
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: "safe".to_string(),
+                outcomes: HashMap::from([
+                    ("go".to_string(), "auto".to_string()),
+                    ("safe".to_string(), "vm".to_string()),
+                ]),
+                question: DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                temperature: None,
+                min_probability: HashMap::new(),
+            },
+        );
+        let cfg = config.decision.get_mut("auto").unwrap();
+        cfg.outcomes.insert("easy".to_string(), "mid".to_string());
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("cycle"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_caps_depth_at_three() {
+        // A chain of 4 decision models rejects; 3 passes.
+        let mut config = decision_config();
+        for name in ["d1", "d2", "d3"] {
+            config.virtual_models.insert(name.to_string(), Vec::new());
+            config
+                .policies
+                .insert(name.to_string(), PolicyConfig::Decision);
+            let mut criteria = serde_json::Map::new();
+            criteria.insert(
+                "go".to_string(),
+                serde_json::Value::String("next".to_string()),
+            );
+            criteria.insert(
+                "safe".to_string(),
+                serde_json::Value::String("stay put".to_string()),
+            );
+            config.decision.insert(
+                name.to_string(),
+                DecisionConfig {
+                    judge: "judge".to_string(),
+                    fallback: "safe".to_string(),
+                    outcomes: HashMap::from([
+                        ("go".to_string(), "vm".to_string()),
+                        ("safe".to_string(), "vm".to_string()),
+                    ]),
+                    question: DecisionQuestion {
+                        instructions: "Classify.".to_string(),
+                        criteria,
+                    },
+                    timeout_ms: 1500,
+                    max_chars: 8000,
+                    context_tags: default_decision_context_tags(),
+                    tie_break: Vec::new(),
+                    hysteresis_margin: 0.2,
+                    temperature: None,
+                    min_probability: HashMap::new(),
+                },
+            );
+        }
+        // auto -> d1 -> d2 -> d3: four decision nodes, one too many.
+        let cfg = config.decision.get_mut("auto").unwrap();
+        cfg.outcomes.insert("easy".to_string(), "d1".to_string());
+        config
+            .decision
+            .get_mut("d1")
+            .unwrap()
+            .outcomes
+            .insert("go".to_string(), "d2".to_string());
+        config
+            .decision
+            .get_mut("d2")
+            .unwrap()
+            .outcomes
+            .insert("go".to_string(), "d3".to_string());
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("deeper than 3"), "got: {}", err);
+
+        // Exactly three decision nodes passes.
+        config
+            .decision
+            .get_mut("d2")
+            .unwrap()
+            .outcomes
+            .insert("go".to_string(), "vm".to_string());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_decision_fallback() {
+        let mut config = decision_config();
+        config.virtual_models.insert("mid".to_string(), Vec::new());
+        config
+            .policies
+            .insert("mid".to_string(), PolicyConfig::Decision);
+        let mut criteria = serde_json::Map::new();
+        criteria.insert(
+            "go".to_string(),
+            serde_json::Value::String("next".to_string()),
+        );
+        config.decision.insert(
+            "mid".to_string(),
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: "go".to_string(),
+                outcomes: HashMap::from([("go".to_string(), "vm".to_string())]),
+                question: DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                temperature: None,
+                min_probability: HashMap::new(),
+            },
+        );
+        let cfg = config.decision.get_mut("auto").unwrap();
+        cfg.outcomes.insert("easy".to_string(), "vm".to_string());
+        cfg.fallback = "easy".to_string();
+        cfg.outcomes.insert("easy".to_string(), "mid".to_string());
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("terminate"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_criteria_outcome_mismatch() {
+        let mut config = decision_config();
+        let cfg = config.decision.get_mut("auto").unwrap();
+        cfg.outcomes.remove("complex");
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("must match exactly"),
+            "got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_unknown_fallback() {
+        let mut config = decision_config();
+        config.decision.get_mut("auto").unwrap().fallback = "nope".to_string();
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("not one of the outcomes"),
+            "got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_decision_judge() {
+        let mut config = decision_config();
+        config.decision.get_mut("auto").unwrap().judge = "auto".to_string();
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("judge"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_judge_without_openai_provider() {
+        let mut config = minimal_config();
+        // An Anthropic-only judge pool cannot serve the systemone call.
+        config
+            .providers
+            .push(crate::config::ProviderConfig {
+                name: "anth".to_string(),
+                enabled: true,
+                base_url: "http://127.0.0.1:9/v1/".to_string(),
+                api_key: "k".to_string(),
+                models: vec!["m".to_string()],
+                api: ApiFormat::Anthropic,
+                ..toml::from_str::<ProviderConfig>(
+                    "name = \"x\"\nenabled = true\nbase_url = \"http://x/\"\napi_key = \"k\"\nmodels = [\"m\"]",
+                )
+                .unwrap()
+            });
+        config
+            .virtual_models
+            .insert("judge".to_string(), Vec::new());
+        // ... build a full decision config with the anthropic judge
+        let mut criteria = serde_json::Map::new();
+        criteria.insert(
+            "easy".to_string(),
+            serde_json::Value::String("a".to_string()),
+        );
+        config.virtual_models.insert("auto".to_string(), Vec::new());
+        config
+            .policies
+            .insert("auto".to_string(), PolicyConfig::Decision);
+        config.decision.insert(
+            "auto".to_string(),
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: "easy".to_string(),
+                outcomes: HashMap::from([("easy".to_string(), "vm".to_string())]),
+                question: DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                temperature: None,
+                min_probability: HashMap::new(),
+            },
+        );
+        // Judge pool entry that flattens to the anthropian provider.
+        config
+            .virtual_models
+            .get_mut("judge")
+            .unwrap()
+            .push(VirtualModelTarget {
+                provider: "anth".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            });
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("openai"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_virtual_ref_to_decision() {
+        let mut config = decision_config();
+        config.virtual_models.insert(
+            "group".to_string(),
+            vec![VirtualModelTarget {
+                provider: String::new(),
+                model: String::new(),
+                priority: None,
+                weight: None,
+                virtual_ref: Some("auto".to_string()),
+            }],
+        );
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("no static targets"),
+            "got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_decision_validation_rejects_bad_numbers_and_tags() {
+        let mut config = decision_config();
+        config.decision.get_mut("auto").unwrap().timeout_ms = 0;
+        assert!(config.validate().is_err());
+        let mut config = decision_config();
+        config.decision.get_mut("auto").unwrap().hysteresis_margin = 1.5;
+        assert!(config.validate().is_err());
+        let mut config = decision_config();
+        config
+            .decision
+            .get_mut("auto")
+            .unwrap()
+            .min_probability
+            .insert("complex".to_string(), 1.5);
+        assert!(config.validate().is_err());
+        let mut config = decision_config();
+        config
+            .decision
+            .get_mut("auto")
+            .unwrap()
+            .min_probability
+            .insert("nope".to_string(), 0.5);
+        assert!(config.validate().is_err());
+        let mut config = decision_config();
+        config
+            .decision
+            .get_mut("auto")
+            .unwrap()
+            .context_tags
+            .push("bad tag".to_string());
+        assert!(config.validate().is_err());
+        let mut config = decision_config();
+        config
+            .decision
+            .get_mut("auto")
+            .unwrap()
+            .tie_break
+            .push("nope".to_string());
+        assert!(config.validate().is_err());
+        let mut config = decision_config();
+        config
+            .decision
+            .get_mut("auto")
+            .unwrap()
+            .tie_break
+            .push("easy".to_string());
+        config
+            .decision
+            .get_mut("auto")
+            .unwrap()
+            .tie_break
+            .push("easy".to_string());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_decision_coverage_warnings_name_missing_formats() {
+        // Mixed-format pools: the pure warning list names the decision,
+        // the outcome and the missing format, and stays a warning (the
+        // config validates).
+        let mut config = minimal_config();
+        config.providers.push(ProviderConfig {
+            name: "anth".to_string(),
+            enabled: true,
+            base_url: "http://127.0.0.1:9/v1/".to_string(),
+            api_key: "k".to_string(),
+            models: vec!["am".to_string()],
+            api: ApiFormat::Anthropic,
+            ..minimal_config().providers[0].clone()
+        });
+        config.virtual_models.insert(
+            "judge".to_string(),
+            vec![VirtualModelTarget {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        config.virtual_models.insert(
+            "vm-easy".to_string(),
+            vec![VirtualModelTarget {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        config.virtual_models.insert(
+            "vm-complex".to_string(),
+            vec![VirtualModelTarget {
+                provider: "anth".to_string(),
+                model: "am".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        config.virtual_models.insert(
+            "vm-standard".to_string(),
+            vec![
+                VirtualModelTarget {
+                    provider: "p".to_string(),
+                    model: "m".to_string(),
+                    priority: None,
+                    weight: None,
+                    virtual_ref: None,
+                },
+                VirtualModelTarget {
+                    provider: "anth".to_string(),
+                    model: "am".to_string(),
+                    priority: None,
+                    weight: None,
+                    virtual_ref: None,
+                },
+            ],
+        );
+        config.virtual_models.insert("auto".to_string(), Vec::new());
+        config
+            .policies
+            .insert("auto".to_string(), PolicyConfig::Decision);
+        let mut criteria = serde_json::Map::new();
+        for k in ["easy", "standard", "complex"] {
+            criteria.insert(k.to_string(), serde_json::Value::String("d".to_string()));
+        }
+        config.decision.insert(
+            "auto".to_string(),
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: "standard".to_string(),
+                outcomes: HashMap::from([
+                    ("easy".to_string(), "vm-easy".to_string()),
+                    ("standard".to_string(), "vm-standard".to_string()),
+                    ("complex".to_string(), "vm-complex".to_string()),
+                ]),
+                question: DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                temperature: None,
+                min_probability: HashMap::new(),
+            },
+        );
+        // Still a valid config: single-format routers are legitimate.
+        config.validate().unwrap();
+        let warnings = config.decision_coverage_warnings();
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("outcome 'complex'") && joined.contains("api = \"openai\""),
+            "warnings: {joined}"
+        );
+        assert!(
+            joined.contains("outcome 'easy'") && joined.contains("api = \"anthropic\""),
+            "warnings: {joined}"
+        );
+        assert!(
+            !joined.contains("outcome 'standard'"),
+            "the both-format fallback must not warn: {joined}"
+        );
+        assert!(
+            !joined.contains("judge"),
+            "the judge pool check is separate: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_decision_temperature_range() {
+        // 0 and 2 are accepted (inclusive); outside rejects.
+        let mut config = decision_config();
+        config.decision.get_mut("auto").unwrap().temperature = Some(0.0);
+        config.validate().unwrap();
+        config.decision.get_mut("auto").unwrap().temperature = Some(2.0);
+        config.validate().unwrap();
+        config.decision.get_mut("auto").unwrap().temperature = Some(-0.1);
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("temperature"), "got: {}", err);
+        config.decision.get_mut("auto").unwrap().temperature = Some(2.1);
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("temperature"), "got: {}", err);
+        // Absent is the default and validates.
+        config.decision.get_mut("auto").unwrap().temperature = None;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_decision_temperature_parses_from_toml() {
+        let toml_str = r#"
+[server]
+host = "127.0.0.1"
+port = 8080
+otel_endpoint = "http://127.0.0.1:4318"
+
+[[providers]]
+name = "p"
+enabled = true
+base_url = "http://127.0.0.1:9/v1/"
+api_key = "k"
+models = ["m"]
+
+[virtual_models]
+vm = [{ provider = "p", model = "m" }]
+judge = [{ provider = "p", model = "m" }]
+auto = []
+
+[policies]
+auto = "decision"
+
+[decision.auto]
+judge = "judge"
+fallback = "standard"
+temperature = 1.25
+
+[decision.auto.outcomes]
+standard = "vm"
+
+[decision.auto.question]
+instructions = "Classify."
+
+[decision.auto.question.criteria]
+standard = "Ordinary work"
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.decision["auto"].temperature, Some(1.25));
+        // Omitted: no field, no change in behaviour.
+        let config: Config =
+            toml::from_str(toml_str.replace("\ntemperature = 1.25\n", "\n").as_str()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.decision["auto"].temperature, None);
+    }
+
+    #[test]
+    fn test_decision_coverage_warnings_recurse_into_nested_decision() {
+        // auto -> complex = the `docs` decision model; docs' outcomes are
+        // OpenAI-only. The warning must name the inner router and report
+        // its real leaves, not skip the nested outcome and not claim a
+        // both-formats gap on the decision model itself.
+        let mut config = decision_config();
+        let mk_cfg = |fallback: &str, outcomes: &[(&str, &str)]| {
+            let mut criteria = serde_json::Map::new();
+            for (k, _) in outcomes {
+                criteria.insert(k.to_string(), serde_json::Value::String("d".to_string()));
+            }
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: fallback.to_string(),
+                outcomes: outcomes
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                question: DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                temperature: None,
+                min_probability: HashMap::new(),
+            }
+        };
+        config.virtual_models.insert("docs".to_string(), Vec::new());
+        config
+            .policies
+            .insert("docs".to_string(), PolicyConfig::Decision);
+        config.decision.insert(
+            "docs".to_string(),
+            mk_cfg("code", &[("prose", "vm"), ("code", "vm")]),
+        );
+        let auto = config.decision.get_mut("auto").unwrap();
+        auto.outcomes
+            .insert("complex".to_string(), "docs".to_string());
+        config.validate().unwrap();
+
+        let warnings = config.decision_coverage_warnings().join("\n");
+        assert!(
+            warnings.contains("outcome 'complex -> inner docs (prose)'")
+                && warnings.contains("api = \"anthropic\""),
+            "the nested leaf must name the inner router: {warnings}"
+        );
+        assert!(
+            !warnings.contains("outcome 'complex' "),
+            "the decision model itself is not a leaf: {warnings}"
+        );
+        assert!(
+            warnings.contains("the inner router's fallback outcome"),
+            "a nested gap must say whose fallback it degrades to: {warnings}"
+        );
+
+        // The recursion is guarded: a cyclic chain (which validation
+        // rejects) must still terminate when the pure function is called
+        // on an unvalidated config.
+        let mut cyclic = config.clone();
+        cyclic
+            .decision
+            .get_mut("docs")
+            .unwrap()
+            .outcomes
+            .insert("prose".to_string(), "auto".to_string());
+        let _ = cyclic.decision_coverage_warnings();
+    }
+
+    #[test]
+    fn test_decision_validation_checks_each_table_independently() {
+        // A valid first table must not mask a broken second one: every
+        // [decision.<name>] table is validated on its own.
+        let mut config = decision_config();
+        config.virtual_models.insert("docs".to_string(), Vec::new());
+        config
+            .policies
+            .insert("docs".to_string(), PolicyConfig::Decision);
+        let mut criteria = serde_json::Map::new();
+        criteria.insert(
+            "prose".to_string(),
+            serde_json::Value::String("writing".to_string()),
+        );
+        // Broken: fallback "code" is not one of the outcomes.
+        config.decision.insert(
+            "docs".to_string(),
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: "code".to_string(),
+                outcomes: HashMap::from([("prose".to_string(), "vm".to_string())]),
+                question: DecisionQuestion {
+                    instructions: "Prose or code?".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                temperature: None,
+                min_probability: HashMap::new(),
+            },
+        );
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("docs"),
+            "the second table's error must name it; got: {}",
+            err
+        );
+        // Fixing the second table makes the whole config valid.
+        let docs = config.decision.get_mut("docs").unwrap();
+        docs.fallback = "prose".to_string();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_decision_validation_accepts_default_model_alias_to_decision() {
+        let mut config = decision_config();
+        config.server.default_model = Some("auto".to_string());
+        config.validate().unwrap();
+        config
+            .aliases
+            .insert("gpt-auto".to_string(), "auto".to_string());
+        config.validate().unwrap();
     }
 }

@@ -139,6 +139,21 @@ impl<'a> ProbeGuard<'a> {
         std::mem::take(&mut self.held)
     }
 
+    /// The permits currently held, without disarming.
+    pub fn peek(&self) -> (bool, bool) {
+        self.held
+    }
+
+    /// Disarms and returns the provider-scope permit only.
+    pub fn take_provider(&mut self) -> bool {
+        std::mem::replace(&mut self.held.0, false)
+    }
+
+    /// Disarms and returns the model-scope permit only.
+    pub fn take_model(&mut self) -> bool {
+        std::mem::replace(&mut self.held.1, false)
+    }
+
     /// Records the model scope and its probe claim once the model-level
     /// `admit` has answered, arming the guard for the model permit too.
     pub fn set_model(&mut self, model: &'a str, model_probe: bool) {
@@ -398,31 +413,39 @@ impl AdaptivePriorityStrategy {
         &self,
         provider: &ProviderState,
         model: &str,
-        selected_probe: (bool, bool),
+        held: &mut ProbeGuard<'_>,
         outcome: Outcome,
         retry_after: Option<Duration>,
     ) {
-        let (provider_probe, model_probe) = selected_probe;
         let health = provider.model_health.get(model);
         let pv = CircuitView::of_provider(provider);
         let mv = CircuitView::of_model(model, &health);
         let limits = self.limits(provider);
         let threshold = limits.threshold;
-        let release = |view: &CircuitView<'_>, held: bool| {
-            if held {
-                view.probe.store(false, Ordering::SeqCst);
-            }
-        };
 
+        // Each scope's permit is disarmed only after its release has
+        // actually happened (the record_* calls store `false` as their last
+        // step). A drop inside those RwLock awaits then leaves the not-yet-
+        // released permits to the guard's own Drop instead of stranding
+        // them; a scope already released cannot be double-released because
+        // take_* disarms it.
         match outcome {
             Outcome::Success => {
+                let provider_probe = held.peek().0;
                 self.record_success(&pv, provider_probe).await;
+                held.take_provider();
+                let model_probe = held.peek().1;
                 self.record_success(&mv, model_probe).await;
+                held.take_model();
             },
             Outcome::Unreachable => {
+                let provider_probe = held.peek().0;
                 self.record_failure(&pv, limits, provider_probe, None, None)
                     .await;
-                release(&mv, model_probe);
+                held.take_provider();
+                if held.take_model() {
+                    mv.probe.store(false, Ordering::SeqCst);
+                }
             },
             Outcome::ModelError | Outcome::ModelTimeout | Outcome::RateLimited => {
                 if outcome == Outcome::ModelTimeout {
@@ -434,12 +457,17 @@ impl AdaptivePriorityStrategy {
                 } else {
                     (None, None)
                 };
+                let model_probe = held.peek().1;
                 self.record_failure(&mv, limits, model_probe, status, retry)
                     .await;
+                held.take_model();
                 // The host answered, so the provider itself is reachable.
-                if provider_probe {
+                // Peek, await the release, then disarm: taking before the
+                // await would strand the permit on a mid-await drop.
+                if held.peek().0 {
                     self.record_success(&pv, true).await;
                 }
+                held.take_provider();
             },
         }
     }
