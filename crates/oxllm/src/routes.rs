@@ -691,8 +691,10 @@ fn judge_dispatch(
 
 /// Calls the judge through the normal proxy path (model rewrite, circuit
 /// breaking, failover, its own request records). Runs in a spawned task so
-/// the wait can time out without dropping the attempt mid-flight (which
-/// would strand probe permits); the task itself is bounded by the judge
+/// the decision wait can time out while the attempt finishes normally and
+/// reports to its breaker (the ProbeGuard already covers cancellation, but
+/// a cancelled judge attempt would count against the judge pool's health
+/// without producing an answer); the task itself is bounded by the judge
 /// providers' upstream timeouts. A semaphore permit moves into the task, so
 /// in-flight judge calls stay capped even past the decision timeout.
 async fn call_judge(
@@ -720,7 +722,16 @@ async fn call_judge(
     let response = tokio::time::timeout(std::time::Duration::from_millis(runtime.timeout_ms), task)
         .await
         .map_err(|_| DecisionReason::JudgeTimeout)?
-        .map_err(|_| DecisionReason::JudgeFailed)?;
+        .map_err(|e| {
+            // The judge task ended without a Response: a panic inside the
+            // nested proxy_request. Leave a trace with its reason.
+            error!(
+                request_id = %ctx.request_id,
+                "decision judge task join error: {}",
+                e
+            );
+            DecisionReason::JudgeFailed
+        })?;
     if !response.status().is_success() {
         return Err(DecisionReason::JudgeFailed);
     }
@@ -728,7 +739,7 @@ async fn call_judge(
         .await
         .map_err(|_| DecisionReason::BadAnswer)?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| DecisionReason::BadAnswer)?;
-    let answer = parse_judge_answer(&value).ok_or(DecisionReason::BadAnswer)?;
+    let answer = parse_judge_answer(&value, &runtime.outcomes).ok_or(DecisionReason::BadAnswer)?;
     Ok((answer, started.elapsed().as_millis() as u64))
 }
 
@@ -839,16 +850,27 @@ async fn decide(
     let session = session_key(app_state, headers, payload);
     let fingerprint = conversation_fingerprint(payload, spec.api);
     let key = decision_key(&runtime.name, session.as_deref(), fingerprint);
-    let incumbent = app_state.decision_memory.get(key);
+    // An incumbent whose outcome vanished from the config (a reload that
+    // renamed or removed it) is no incumbent: serving it would loop to the
+    // depth cap instead of classifying fresh.
+    let incumbent = app_state
+        .decision_memory
+        .get(key)
+        .filter(|snap| runtime.outcomes.contains_key(&snap.outcome));
 
-    let result = if std::ptr::eq(spec, &COUNT_TOKENS_SPEC) {
+    // Endpoint identity from an explicit field, not pointer equality on the
+    // spec consts (references to the same constant are not guaranteed to
+    // share an address; thin-LTO builds can duplicate them) and not the
+    // `operation` label (renaming a telemetry label must not change
+    // routing).
+    let result = if spec.kind == EndpointKind::CountTokens {
         // Sticky-only: the client must count tokens against the model that
         // serves its session, never a judged fallback.
         match &incumbent {
             Some(snap) => sticky(snap),
             None => no_input(),
         }
-    } else if std::ptr::eq(spec, &CHAT_SPEC) || std::ptr::eq(spec, &MESSAGES_SPEC) {
+    } else if spec.kind == EndpointKind::Conversation {
         match classify_user_turn(payload, spec.api, &runtime.context_tags) {
             UserTurn::New(text) => judge_and_choose(ctx, &text, incumbent.as_ref(), false).await,
             UserTurn::Continuation => match &incumbent {
@@ -921,6 +943,7 @@ async fn decide(
     let target = runtime
         .outcomes
         .get(&result.outcome)
+        .or_else(|| runtime.outcomes.get(&runtime.fallback_outcome))
         .cloned()
         .unwrap_or_else(|| runtime.name.clone());
     let record = DecisionRecord {
@@ -1052,6 +1075,20 @@ fn apply_weighted_sharing(ordered: &mut [RouteCandidate<'_>]) {
     }
 }
 
+/// What the decision policy needs to know about an endpoint's shape.
+/// Separate from `operation` (a telemetry label): renaming a label must not
+/// silently change routing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndpointKind {
+    /// Has a `messages` array and a new user turn to classify.
+    Conversation,
+    /// Claude-style token counting: same `model`, no classification; follow
+    /// the session's incumbent so the count matches the model that serves.
+    CountTokens,
+    /// Anything else (embeddings, decisions, completions, systemone, ...).
+    Other,
+}
+
 /// Per-endpoint configuration for the shared proxy loop.
 struct EndpointSpec {
     /// Path appended to the provider base URL ("embeddings",
@@ -1080,6 +1117,8 @@ struct EndpointSpec {
     /// are recorded instead). Used by the decision policy's judge calls:
     /// upstream error bodies can echo the classified prompt.
     redact_upstream_errors: bool,
+    /// Endpoint shape, for the decision policy. Defaults to `Other`.
+    kind: EndpointKind,
 }
 
 /// How an endpoint names its virtual model.
@@ -1513,7 +1552,7 @@ async fn proxy_request(
                             .feedback_entry(
                                 state,
                                 &target_model,
-                                held.take(),
+                                &mut held,
                                 Outcome::ModelTimeout,
                                 None,
                             )
@@ -1586,7 +1625,7 @@ async fn proxy_request(
                             .feedback_entry(
                                 target_provider_state,
                                 &target_model,
-                                held.take(),
+                                &mut held,
                                 Outcome::ModelError,
                                 None,
                             )
@@ -1639,7 +1678,7 @@ async fn proxy_request(
                     .feedback_entry(
                         target_provider_state,
                         &target_model,
-                        held.take(),
+                        &mut held,
                         Outcome::Success,
                         None,
                     )
@@ -1828,7 +1867,7 @@ async fn proxy_request(
                     .feedback_entry(
                         target_provider_state,
                         &target_model,
-                        held.take(),
+                        &mut held,
                         outcome,
                         retry_after,
                     )
@@ -1869,7 +1908,7 @@ async fn proxy_request(
                     .feedback_entry(
                         target_provider_state,
                         &target_model,
-                        held.take(),
+                        &mut held,
                         outcome,
                         None,
                     )
@@ -1944,7 +1983,11 @@ async fn proxy_request(
         error: if spec.redact_upstream_errors {
             // Judge calls: upstream error bodies can echo the classified
             // prompt, so never record them.
-            Some(format!("upstream status {}", last_failed_status))
+            Some(if attempts == 0 {
+                "no available judge provider".to_string()
+            } else {
+                format!("upstream status {}", last_failed_status)
+            })
         } else {
             Some(last_upstream_error)
         },
@@ -1962,6 +2005,7 @@ const EMBEDDINGS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    kind: EndpointKind::Other,
     redact_upstream_errors: false,
 };
 
@@ -1994,6 +2038,7 @@ const DECISIONS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    kind: EndpointKind::Other,
     redact_upstream_errors: false,
 };
 
@@ -2030,6 +2075,7 @@ const SYSTEMONE_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    kind: EndpointKind::Other,
     redact_upstream_errors: false,
 };
 
@@ -2044,6 +2090,7 @@ const JUDGE_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    kind: EndpointKind::Other,
     redact_upstream_errors: true,
 };
 
@@ -2079,6 +2126,7 @@ const COMPLETIONS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    kind: EndpointKind::Other,
     redact_upstream_errors: false,
 };
 
@@ -2112,6 +2160,7 @@ const CHAT_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    kind: EndpointKind::Conversation,
     redact_upstream_errors: false,
 };
 
@@ -2135,6 +2184,7 @@ const MESSAGES_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Anthropic,
     stateful: false,
     model: ModelField::Required,
+    kind: EndpointKind::Conversation,
     redact_upstream_errors: false,
 };
 
@@ -2167,6 +2217,7 @@ const COUNT_TOKENS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Anthropic,
     stateful: false,
     model: ModelField::Required,
+    kind: EndpointKind::CountTokens,
     redact_upstream_errors: false,
 };
 
@@ -2263,11 +2314,12 @@ fn stream_upstream_body(
                 circuit: app_state.circuit,
             };
             let before = *provider_state.circuit.read().await;
+            let mut held = ProbeGuard::new(provider_state, Some(model_name.as_str()), held);
             strategy
                 .feedback_entry(
                     provider_state,
                     &model_name,
-                    held,
+                    &mut held,
                     if stream_success {
                         Outcome::Success
                     } else {
@@ -2676,6 +2728,7 @@ const RESPONSES_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: true,
     model: ModelField::Required,
+    kind: EndpointKind::Other,
     redact_upstream_errors: false,
 };
 
@@ -2689,6 +2742,7 @@ const RESPONSES_COMPACT_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: true,
     model: ModelField::Optional,
+    kind: EndpointKind::Other,
     redact_upstream_errors: false,
 };
 
@@ -2700,6 +2754,7 @@ const RESPONSES_INPUT_TOKENS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: true,
     model: ModelField::Optional,
+    kind: EndpointKind::Other,
     redact_upstream_errors: false,
 };
 
@@ -2714,6 +2769,7 @@ const CONVERSATIONS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: true,
     model: ModelField::Absent,
+    kind: EndpointKind::Other,
     redact_upstream_errors: false,
 };
 

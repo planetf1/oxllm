@@ -185,6 +185,19 @@ pub fn classify_user_turn(payload: &Value, api: ApiFormat, context_tags: &[Strin
 /// Matched pairs only: an unterminated opener (`#include <memory>` in a
 /// question about C++, a lone `<context>` in prose) is left as text.
 /// Harness-injected blocks are always closed, so nothing real is lost.
+/// True when `after` (the text following a `<`) could open `tag`: the tag
+/// name is a prefix and the very next byte is a delimiter that may legally
+/// follow a tag name in an opener (`>`, space, tab, newline, carriage
+/// return). Without the delimiter check, `<contextual` and `<context:` would
+/// each search for the next `>` and rescan the tail, which is quadratic on
+/// adversarial input even though `<` alone is handled.
+fn opens_tag(after: &str, tag: &str) -> bool {
+    after
+        .strip_prefix(tag)
+        .and_then(|tail| tail.as_bytes().first().copied())
+        .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+}
+
 pub fn strip_context_tags(text: &str, tags: &[String]) -> String {
     if tags.is_empty() || !text.contains('<') {
         return text.to_string();
@@ -193,6 +206,18 @@ pub fn strip_context_tags(text: &str, tags: &[String]) -> String {
     let mut rest = text;
     'outer: while let Some(start) = rest.find('<') {
         let after = &rest[start + 1..];
+        // Only look for a closing `>` when this `<` could actually open one
+        // of the configured tags (name plus a legal delimiter). Searching
+        // otherwise rescan the tail once per `<`, which is quadratic both on
+        // pasted logs (`x < y`, measured 359 ms at 400 KB) and on tag
+        // prefixes that are not tags (`<contextual `, measured 210 ms at
+        // 400 KB). With the check, the scan is linear: each `<` either
+        // advances one byte or skips a whole matched block.
+        if !tags.iter().any(|t| opens_tag(after, t)) {
+            out.push_str(&rest[..start + 1]);
+            rest = &rest[start + 1..];
+            continue;
+        }
         let Some(tag_end) = after.find('>').map(|i| i + start + 1) else {
             // Unterminated opener at the end: keep as text.
             out.push_str(rest);
@@ -201,9 +226,11 @@ pub fn strip_context_tags(text: &str, tags: &[String]) -> String {
         let name = &rest[start + 1..tag_end];
         let name = name.split_whitespace().next().unwrap_or("");
         let Some(tag) = tags.iter().find(|t| name == t.as_str()) else {
-            // Some other tag: copy the opener, keep scanning.
-            out.push_str(&rest[..tag_end]);
-            rest = &rest[tag_end..];
+            // A configured-tag prefix that is not the tag itself
+            // (`<contextual`): advance past this `<` only, so a stray `<`
+            // cannot swallow a real opener further on.
+            out.push_str(&rest[..start + 1]);
+            rest = &rest[start + 1..];
             continue;
         };
         // Find the matching close after the opener; nesting of the same tag
@@ -230,6 +257,7 @@ pub fn strip_context_tags(text: &str, tags: &[String]) -> String {
                 if after_name.starts_with('>')
                     || after_name.starts_with(' ')
                     || after_name.starts_with('\n')
+                    || after_name.starts_with('\t')
                 {
                     depth += 1;
                 }
@@ -240,6 +268,10 @@ pub fn strip_context_tags(text: &str, tags: &[String]) -> String {
         }
         match close_at {
             Some(end) => {
+                // Keep the text that preceded the opener: the user's
+                // question often comes before an injected block (trailing
+                // reminders), not after it.
+                out.push_str(&rest[..start]);
                 rest = &rest[end..];
                 continue 'outer;
             },
@@ -363,20 +395,20 @@ pub fn choose(
         }
     }
 
-    // Hysteresis: a challenger must beat the incumbent's current
-    // probability by the margin, or the session holds (a switch moves to a
-    // different chain and discards the upstream prompt cache). A degraded
-    // incumbent counts as no incumbent.
+    // Hysteresis: a challenger must beat the incumbent's probability in
+    // the *current* answer by the margin, or the session holds (a switch
+    // moves to a different chain and discards the upstream prompt cache).
+    // Reading the incumbent's stored vector instead would pin a session to
+    // one confident early classification. A degraded incumbent counts as
+    // no incumbent.
     if reason == DecisionReason::Judged && runtime.hysteresis_margin > 0.0 && outcome != fallback {
         if let Some(incumbent) = incumbent {
             if !incumbent.degraded
                 && incumbent.outcome != outcome
                 && runtime.outcomes.contains_key(&incumbent.outcome)
             {
-                let incumbent_p = incumbent
-                    .probabilities
-                    .as_ref()
-                    .and_then(|m| m.get(&incumbent.outcome))
+                let incumbent_p = probabilities
+                    .get(&incumbent.outcome)
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
                 let challenger_p = probabilities
@@ -441,20 +473,32 @@ pub struct JudgeAnswer {
     pub probabilities: Map<String, Value>,
 }
 
-/// Parses a System One response body. Anything unexpected is `None`
-/// (reason `bad_answer`): missing answer, non-choice type, unknown choice,
-/// missing or non-numeric probabilities.
-pub fn parse_judge_answer(body: &Value) -> Option<JudgeAnswer> {
+/// Parses a System One response body against the configured outcomes.
+/// Anything unexpected is `None` (reason `bad_answer`): missing answer,
+/// non-choice type, a `choice` that is not a configured outcome, a
+/// probability vector naming none of the configured outcomes, or missing /
+/// non-numeric probabilities. Drifted criteria must degrade loudly, not
+/// route every request through a tie-break.
+pub fn parse_judge_answer(
+    body: &Value,
+    outcomes: &std::collections::HashMap<String, String>,
+) -> Option<JudgeAnswer> {
     let answer = body.get("answers")?.get(DECISION_QUESTION_ID)?;
     if answer.get("type").and_then(Value::as_str) != Some("choice") {
         return None;
     }
     let choice = answer.get("choice")?.as_str()?.to_string();
+    if !outcomes.contains_key(&choice) {
+        return None;
+    }
     let probabilities = answer.get("probabilities")?.as_object()?.clone();
     if probabilities.is_empty() {
         return None;
     }
     if probabilities.values().any(|v| v.as_f64().is_none()) {
+        return None;
+    }
+    if !probabilities.keys().any(|k| outcomes.contains_key(k)) {
         return None;
     }
     Some(JudgeAnswer {
@@ -471,10 +515,12 @@ mod tests {
 
     fn runtime() -> DecisionRuntime {
         let mut criteria = Map::new();
+        // Neither sorted nor reverse-sorted: an implementation that sorts
+        // either way must fail the order tests.
         for (k, v) in [
-            ("easy", "Factual Q&A"),
             ("standard", "Ordinary work"),
             ("complex", "Design decisions"),
+            ("easy", "Factual Q&A"),
         ] {
             criteria.insert(k.to_string(), Value::String(v.to_string()));
         }
@@ -572,6 +618,30 @@ mod tests {
         assert_eq!(c.raw_outcome, "easy");
         assert_eq!(c.outcome, "standard");
         assert_eq!(c.reason, DecisionReason::Held);
+        // Discriminating case: the incumbent's STORED probability is high
+        // (0.9) but its CURRENT probability is low (0.2). Hysteresis must
+        // read the current vector, so a challenger at 0.75 (a 0.55 lead)
+        // switches; reading the stored vector would hold.
+        let confident_incumbent = DecisionSnapshot {
+            outcome: "standard".to_string(),
+            probabilities: Some(probs(&[
+                ("easy", 0.05),
+                ("standard", 0.9),
+                ("complex", 0.05),
+            ])),
+            degraded: false,
+        };
+        let c = choose(
+            &rt,
+            &probs(&[("easy", 0.75), ("standard", 0.2), ("complex", 0.05)]),
+            Some(&confident_incumbent),
+        );
+        assert_eq!(c.raw_outcome, "easy");
+        assert_eq!(
+            c.outcome, "easy",
+            "hysteresis must compare against the current vector, not the stored one"
+        );
+        assert_eq!(c.reason, DecisionReason::Judged);
         // Challenger wins by more than the margin: switch.
         let c = choose(
             &rt,
@@ -594,6 +664,87 @@ mod tests {
         assert_eq!(c.outcome, "easy");
     }
 
+    /// Stripping must stay linear: a pasted log or diff full of `<` with no
+    /// tag resembles this exactly. Guards against the rescan-per-stray-`<`
+    /// regression that measured 359 ms at 400 KB against ~1 ms before.
+    /// Times `strip_context_tags` on one adversarial shape at two sizes and
+    /// asserts linear scaling plus an absolute bound. Shared by the stray
+    /// `<` and tag-prefix cases: the first shape is a stray `<` far from any
+    /// `>`, the others are prefixes of a configured tag that are not the
+    /// tag (`<contextual `, `<context: `), which also strand a distant `>`.
+    fn assert_strip_linear(label: &str, unit: &str) {
+        let tags = default_tags();
+        let build = |n: usize| {
+            let mut text = unit.repeat(n);
+            text.push('>');
+            text
+        };
+        let small = build(50_000);
+        let large = build(100_000);
+        // Warm up (allocator, branch predictor) before timing.
+        std::hint::black_box(strip_context_tags(&small, &tags));
+        let start = std::time::Instant::now();
+        let out_small = strip_context_tags(&small, &tags);
+        let small_time = start.elapsed();
+        let start = std::time::Instant::now();
+        let out_large = strip_context_tags(&large, &tags);
+        let large_time = start.elapsed();
+        assert_eq!(out_small.len(), small.len(), "{label}: nothing to strip");
+        assert_eq!(out_large.len(), large.len(), "{label}: nothing to strip");
+        // Generous bound: even an unoptimised build finishes 600 KB well
+        // under a second when linear; the quadratic versions needed 1-2 s.
+        assert!(
+            large_time < std::time::Duration::from_millis(500),
+            "{label}: stripping 600 KB took {large_time:?} (small: {small_time:?})"
+        );
+        // Doubling the input must not quadruple the time. The floor keeps
+        // timer noise from failing the test on a fast machine.
+        if small_time > std::time::Duration::from_millis(5) {
+            assert!(
+                large_time < small_time * 3,
+                "{label}: look superlinear: {small_time:?} -> {large_time:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_stays_linear_on_stray_lt() {
+        assert_strip_linear("stray '<'", "x < y ");
+    }
+
+    #[test]
+    fn test_strip_stays_linear_on_tag_prefixes() {
+        // A configured tag name as a prefix of a longer word, with a `>`
+        // far away: must not rescan the tail per occurrence.
+        assert_strip_linear("tag prefix '<contextual '", "<contextual ");
+        assert_strip_linear("tag prefix '<context: '", "<context: ");
+        // Same for the other configured tags.
+        assert_strip_linear("tag prefix '<memory: '", "<memory: ");
+    }
+
+    #[test]
+    fn test_strip_leaves_tag_prefix_words_alone() {
+        let tags = default_tags();
+        // `<contextual>` is not `<context>`: leave it, and its text, alone.
+        assert_eq!(
+            strip_context_tags("<contextual>text</contextual>", &tags),
+            "<contextual>text</contextual>"
+        );
+        assert_eq!(
+            strip_context_tags("<memory-leak>text</memory-leak>", &tags),
+            "<memory-leak>text</memory-leak>"
+        );
+        // A real opener with attributes is still stripped.
+        assert_eq!(
+            strip_context_tags("<context source=\"x\">secret</context>keep", &tags),
+            "keep"
+        );
+        assert_eq!(
+            strip_context_tags("<context\rsource=\"x\">secret</context>keep", &tags),
+            "keep"
+        );
+    }
+
     #[test]
     fn test_strip_matched_pairs_only() {
         let tags = default_tags();
@@ -604,9 +755,41 @@ mod tests {
             ),
             "what is 2+2"
         );
+        // Text before a matched tag must survive: trailing reminders are
+        // the common shape.
+        assert_eq!(
+            strip_context_tags("question <context>x</context>", &tags),
+            "question "
+        );
+        assert_eq!(
+            strip_context_tags("hello <context>x</context> world", &tags),
+            "hello  world"
+        );
+        assert_eq!(
+            strip_context_tags(
+                "Fix the login bug\n<system-reminder>r</system-reminder>",
+                &tags
+            ),
+            "Fix the login bug\n"
+        );
+        // A stray `<` must not swallow a real opener further on.
+        assert_eq!(
+            strip_context_tags(
+                "is 3 < 4?\n<system-reminder>SECRET</system-reminder>",
+                &tags
+            ),
+            "is 3 < 4?\n"
+        );
         // Nested same-tag blocks.
         assert_eq!(
             strip_context_tags("<context>a<context>b</context>c</context>real", &tags),
+            "real"
+        );
+        // A nested opener with an attribute starts with a tab: the depth
+        // counter must recognise it, or the block closes at the inner tag
+        // and leaks the rest to the judge.
+        assert_eq!(
+            strip_context_tags("<context>a<context\tx>b</context>c</context>real", &tags),
             "real"
         );
         // Unterminated opener stays as text (#include <memory>).
@@ -803,22 +986,44 @@ mod tests {
 
     #[test]
     fn test_parse_judge_answer() {
+        let outcomes = HashMap::from([
+            ("easy".to_string(), "easy-vm".to_string()),
+            ("standard".to_string(), "standard-vm".to_string()),
+        ]);
         let good = serde_json::json!({
             "answers": {"tier": {"type": "choice", "choice": "easy",
                 "probabilities": {"easy": 0.9, "standard": 0.1}}}
         });
-        let a = parse_judge_answer(&good).unwrap();
+        let a = parse_judge_answer(&good, &outcomes).unwrap();
         assert_eq!(a.choice, "easy");
         // Missing probabilities.
         let bad = serde_json::json!({
             "answers": {"tier": {"type": "choice", "choice": "easy"}}
         });
-        assert!(parse_judge_answer(&bad).is_none());
+        assert!(parse_judge_answer(&bad, &outcomes).is_none());
         // Wrong type.
         let bad = serde_json::json!({
             "answers": {"tier": {"type": "score", "score": 0.5}}
         });
-        assert!(parse_judge_answer(&bad).is_none());
+        assert!(parse_judge_answer(&bad, &outcomes).is_none());
+        // A choice that is not a configured outcome.
+        let bad = serde_json::json!({
+            "answers": {"tier": {"type": "choice", "choice": "nonsense",
+                "probabilities": {"easy": 0.9, "standard": 0.1}}}
+        });
+        assert!(
+            parse_judge_answer(&bad, &outcomes).is_none(),
+            "drifted criteria must degrade, not route through a tie-break"
+        );
+        // A vector naming none of the configured outcomes.
+        let bad = serde_json::json!({
+            "answers": {"tier": {"type": "choice", "choice": "easy",
+                "probabilities": {"simple": 0.9, "hard": 0.1}}}
+        });
+        assert!(
+            parse_judge_answer(&bad, &outcomes).is_none(),
+            "a vector with no configured outcomes must degrade"
+        );
     }
 
     #[test]
@@ -828,9 +1033,12 @@ mod tests {
         let serialized = serde_json::to_string(&body).unwrap();
         let criteria_start = serialized.find("\"criteria\"").unwrap();
         let rest = &serialized[criteria_start..];
-        let easy = rest.find("\"easy\"").unwrap();
         let standard = rest.find("\"standard\"").unwrap();
         let complex = rest.find("\"complex\"").unwrap();
-        assert!(easy < standard && standard < complex, "{serialized}");
+        let easy = rest.find("\"easy\"").unwrap();
+        assert!(
+            standard < complex && complex < easy,
+            "criteria order must be standard, complex, easy; got: {serialized}"
+        );
     }
 }

@@ -3783,7 +3783,7 @@ mod integration_tests {
             decisions: Default::default(),
             decision_memory: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -3939,7 +3939,7 @@ mod integration_tests {
             decision_memory: Default::default(),
             api_keys: vec!["sekrit".to_string()],
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -4087,7 +4087,7 @@ mod integration_tests {
             decisions: Default::default(),
             decision_memory: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -4315,7 +4315,7 @@ mod integration_tests {
             decisions: Default::default(),
             decision_memory: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -4479,7 +4479,7 @@ mod integration_tests {
             decisions: Default::default(),
             decision_memory: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -4601,7 +4601,7 @@ mod integration_tests {
             decisions: Default::default(),
             decision_memory: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -4745,7 +4745,7 @@ mod integration_tests {
             decisions: Default::default(),
             decision_memory: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -6292,7 +6292,7 @@ vm = [
             reload_health: Default::default(),
             request_log: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -6435,7 +6435,7 @@ vm = [
             reload_health: Default::default(),
             request_log: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -6470,13 +6470,34 @@ vm = [
             ))
             .unwrap();
         use tower::ServiceExt;
-        let handler = router.oneshot(request);
-        // Drop the handler future while the upstream hangs: the exact shape
-        // of a client disconnect mid-attempt.
-        let dropped = tokio::time::timeout(std::time::Duration::from_millis(300), handler).await;
+        // Positive control first: run the request in a task, wait until
+        // selection has claimed both probe permits, and assert they are
+        // held. Aborting the task then drops the handler future at an
+        // await point - the exact shape of a client disconnect mid-attempt.
+        let handler = tokio::spawn(async move { router.oneshot(request).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let claimed = loop {
+            if provider_probe.load(std::sync::atomic::Ordering::SeqCst)
+                && model_health
+                    .probe_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
         assert!(
-            dropped.is_err(),
-            "the upstream hangs, so the request must still be in flight"
+            claimed,
+            "selection must claim both probe permits while the request is in flight"
+        );
+        handler.abort();
+        let joined = handler.await;
+        assert!(
+            joined.is_err() && joined.unwrap_err().is_cancelled(),
+            "the request must have been in flight when it was aborted, not finished"
         );
         assert!(
             !provider_probe.load(std::sync::atomic::Ordering::SeqCst),
@@ -6656,7 +6677,7 @@ vm = [
             reload_health: Default::default(),
             request_log: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -6795,7 +6816,7 @@ vm = [
             reload_health: Default::default(),
             request_log: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -9294,10 +9315,12 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
 
     fn decision_test_config(timeout_ms: u64) -> oxllm_core::config::DecisionConfig {
         let mut criteria = serde_json::Map::new();
+        // Neither sorted nor reverse-sorted, so an implementation that
+        // re-sorts either way fails the wire-order assertion.
         for (k, v) in [
-            ("easy", "Factual Q&A"),
             ("standard", "Ordinary work"),
             ("complex", "Design decisions"),
+            ("easy", "Factual Q&A"),
         ] {
             criteria.insert(k.to_string(), serde_json::json!(v));
         }
@@ -9377,11 +9400,39 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             weight: None,
             virtual_ref: None,
         };
+        // An Anthropic-format provider sharing the standard stub, so the
+        // complex chain can serve both wire formats (chat stays on its
+        // OpenAI entry; /v1/messages/count_tokens needs the Anthropic one).
+        let anth = ProviderState {
+            name: "anth-p".to_string(),
+            base_url: Url::parse(&format!("http://{}/v1/", standard_addr)).unwrap(),
+            api_key: "k".to_string(),
+            models: vec!["am".to_string()],
+            upstream_timeout_secs: None,
+            cost_per_mtok: None,
+            api: ApiFormat::Anthropic,
+            tuning: Default::default(),
+            circuit: Arc::new(RwLock::new(CircuitState::Closed)),
+            consecutive_failures: Arc::new(RwLock::new(0)),
+            rate_limited_until: Arc::new(RwLock::new(None)),
+            last_attempt_time: Arc::new(RwLock::new(None)),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+            manual_disabled: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            successes: AtomicU64::new(0),
+            tokens_input: AtomicU64::new(0),
+            tokens_output: AtomicU64::new(0),
+            model_stats: Arc::new(ModelStats::default()),
+            model_health: Default::default(),
+        };
         let mut vms = std::collections::HashMap::new();
         vms.insert("judge".to_string(), vec![target("judge-p", "jm")]);
         vms.insert("easy".to_string(), vec![target("easy-p", "em")]);
         vms.insert("standard".to_string(), vec![target("standard-p", "sm")]);
-        vms.insert("complex".to_string(), vec![target("easy-p", "em")]);
+        vms.insert(
+            "complex".to_string(),
+            vec![target("easy-p", "em"), target("anth-p", "am")],
+        );
         vms.insert("auto".to_string(), Vec::new());
         let mut policies = std::collections::HashMap::new();
         policies.insert("auto".to_string(), RoutingPolicy::Decision);
@@ -9398,6 +9449,7 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
                 mk("judge-p", judge_addr, "jm"),
                 mk("easy-p", easy_addr, "em"),
                 mk("standard-p", standard_addr, "sm"),
+                anth,
             ],
             virtual_models: vms,
             aliases: Default::default(),
@@ -9419,7 +9471,7 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             reload_health: Default::default(),
             request_log: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
-            upstream_timeout_secs: 5,
+            upstream_timeout_secs: 2,
         });
 
         let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
@@ -9437,6 +9489,15 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             .route(
                 "/v1/chat/completions",
                 axum::routing::post(routes::create_chat_completions),
+            )
+            .route("/v1/messages", axum::routing::post(routes::create_messages))
+            .route(
+                "/v1/messages/count_tokens",
+                axum::routing::post(routes::count_tokens),
+            )
+            .route(
+                "/v1/embeddings",
+                axum::routing::post(routes::create_embeddings),
             )
             .route("/v1/models", axum::routing::get(routes::list_models))
             .route("/status", axum::routing::get(routes::get_status))
@@ -9507,7 +9568,7 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
         let criteria = &judge_json["questions"]["tier"]["criteria"];
         assert_eq!(
             criteria.as_object().unwrap().keys().collect::<Vec<_>>(),
-            vec!["easy", "standard", "complex"],
+            vec!["standard", "complex", "easy"],
             "criteria key order must survive to the wire"
         );
         assert_eq!(
@@ -9653,9 +9714,9 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
         let easy_body = r#"{"choices":[{"message":{"role":"assistant","content":"from-easy"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
         let judge_recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let easy_addr =
-            spawn_recording_upstream(vec![http_response(easy_body); 4], Default::default()).await;
+            spawn_recording_upstream(vec![http_response(easy_body); 32], Default::default()).await;
         let standard_addr =
-            spawn_recording_upstream(vec![http_response(standard_body); 4], Default::default())
+            spawn_recording_upstream(vec![http_response(standard_body); 32], Default::default())
                 .await;
         // Judge answers complex on the first turn, then dies.
         let fail = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_string();
@@ -9740,10 +9801,39 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             "a judge failure without an incumbent must degrade to the fallback"
         );
 
-        // After enough consecutive failures, /status reports the problem.
-        let runtime = app_state.decisions["auto"].clone();
-        for _ in 0..oxllm_core::state::DECISION_DEGRADED_PROBLEM_THRESHOLD {
-            runtime.record_reason(oxllm_core::state::DecisionReason::JudgeTimeout);
+        // After enough consecutive judge failures driven by real requests -
+        // new turns interleaved with tool-step continuations, which must
+        // not reset the count - /status reports the problem.
+        for i in 0..(oxllm_core::state::DECISION_DEGRADED_PROBLEM_THRESHOLD - 1) {
+            let session = format!("loop-{}", i);
+            let res = client
+                .post(format!("http://{}/v1/chat/completions", proxy_addr))
+                .header("x-session-id", &session)
+                .header("content-type", "application/json")
+                .body(chat_body("a new turn against a dead judge"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            // A tool-step continuation in the same session: sticky, and
+            // must not reset the consecutive-failure count.
+            let continuation = serde_json::json!({
+                "model": "auto",
+                "messages": [
+                    {"role": "user", "content": "a new turn against a dead judge"},
+                    {"role": "assistant", "content": "ok", "tool_calls": []},
+                    {"role": "tool", "content": "42"}
+                ]
+            });
+            let res = client
+                .post(format!("http://{}/v1/chat/completions", proxy_addr))
+                .header("x-session-id", &session)
+                .header("content-type", "application/json")
+                .body(continuation.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
         }
         let status: Value = client
             .get(format!("http://{}/status", proxy_addr))
@@ -9815,6 +9905,35 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
                 .is_some_and(|d| d.reason == "judge_timeout")),
             "a hung judge must degrade with judge_timeout"
         );
+        // The judge task must be detached, not cancelled: it holds a
+        // semaphore permit that comes back only when the attempt finishes
+        // at the judge provider's upstream timeout (2 s in this fixture),
+        // and the finished attempt must reach its breaker by writing its
+        // own terminal record. A cancelled task would release the permit
+        // too, so the record is what proves it ran to completion.
+        let runtime = app_state.decisions["auto"].clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let judge_finished = app_state
+                .request_log
+                .recent(50)
+                .iter()
+                .any(|r| r.endpoint == "systemone" && r.request_id.ends_with(".judge"));
+            if judge_finished
+                && runtime.judge_semaphore.available_permits()
+                    == oxllm_core::state::DECISION_MAX_INFLIGHT_JUDGES
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a detached judge task must run to completion and release its \
+                 semaphore permit (judge record: {}, permits available: {})",
+                judge_finished,
+                runtime.judge_semaphore.available_permits()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     #[tokio::test]
@@ -9855,6 +9974,209 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
                 .as_ref()
                 .is_some_and(|d| d.reason == "bad_answer")),
             "a garbage judge answer must degrade with bad_answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decision_count_tokens_is_sticky_only() {
+        let easy_body = r#"{"choices":[{"message":{"role":"assistant","content":"from-easy"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+        let count_body = r#"{"input_tokens":42}"#;
+        let judge_recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let easy_addr =
+            spawn_recording_upstream(vec![http_response(easy_body); 4], Default::default()).await;
+        let standard_addr =
+            spawn_recording_upstream(vec![http_response(count_body); 4], Default::default()).await;
+        let judge_addr = spawn_recording_upstream(
+            vec![http_response(&judge_answer_body("complex")); 2],
+            judge_recorded.clone(),
+        )
+        .await;
+        let (app_state, proxy_addr) =
+            decision_test_app(judge_addr, easy_addr, standard_addr, 1500).await;
+
+        let client = reqwest::Client::new();
+        // A judged turn establishes the incumbent (complex -> easy-p here).
+        let res = client
+            .post(format!("http://{}/v1/chat/completions", proxy_addr))
+            .header("x-session-id", "ct")
+            .header("content-type", "application/json")
+            .body(chat_body("count tokens for me"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let judge_calls = judge_recorded.lock().await.len();
+
+        // count_tokens with the same model: sticky-only, never judged, and
+        // counted against the incumbent chain rather than the fallback
+        // (standard-p here serves the count body).
+        let res = client
+            .post(format!("http://{}/v1/messages/count_tokens", proxy_addr))
+            .header("x-session-id", "ct")
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "count tokens for me"}]
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["input_tokens"], 42, "served by the incumbent chain");
+        assert_eq!(
+            judge_recorded.lock().await.len(),
+            judge_calls,
+            "count_tokens must never be judged"
+        );
+        let records = app_state.request_log.recent(10);
+        let ct = records
+            .iter()
+            .find(|r| r.endpoint == "count_tokens")
+            .expect("a count_tokens record");
+        assert_eq!(ct.decision.as_ref().unwrap().reason, "sticky");
+        assert_eq!(ct.decision.as_ref().unwrap().outcome, "complex");
+    }
+
+    #[tokio::test]
+    async fn test_decision_unsupported_endpoint_degrades() {
+        let easy_body = r#"{"choices":[{"message":{"role":"assistant","content":"from-easy"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+        let embed_body = r#"{"data":[{"embedding":[0.1],"index":0}],"usage":{"prompt_tokens":1,"total_tokens":1}}"#;
+        let judge_recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let easy_addr =
+            spawn_recording_upstream(vec![http_response(easy_body); 2], Default::default()).await;
+        let standard_addr =
+            spawn_recording_upstream(vec![http_response(embed_body); 2], Default::default()).await;
+        let judge_addr = spawn_recording_upstream(Vec::new(), judge_recorded.clone()).await;
+        let (app_state, proxy_addr) =
+            decision_test_app(judge_addr, easy_addr, standard_addr, 1500).await;
+
+        // Embeddings on a decision model: no messages array to classify, so
+        // the fallback outcome serves it and the judge is never called.
+        let client = reqwest::Client::new();
+        let res = client
+            .post(format!("http://{}/v1/embeddings", proxy_addr))
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"model": "auto", "input": "hello"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert!(
+            judge_recorded.lock().await.is_empty(),
+            "an endpoint without a messages array must not be judged"
+        );
+        let records = app_state.request_log.recent(10);
+        let rec = records
+            .iter()
+            .find(|r| r.endpoint == "embeddings")
+            .expect("an embeddings record");
+        assert_eq!(
+            rec.decision.as_ref().unwrap().reason,
+            "unsupported_endpoint"
+        );
+        assert_eq!(rec.decision.as_ref().unwrap().outcome, "standard");
+    }
+
+    #[tokio::test]
+    async fn test_decision_messages_endpoint_classifies_and_sticks() {
+        // Anthropic /v1/messages end to end on a decision model: the
+        // Conversation arm, block-content classification, and the
+        // tool_result + reminder-text shape staying a continuation.
+        let anthropic_ok = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"from-anthropic"}]}"#;
+        let judge_recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let easy_addr =
+            spawn_recording_upstream(vec![http_response(anthropic_ok); 8], Default::default())
+                .await;
+        let standard_addr =
+            spawn_recording_upstream(vec![http_response(anthropic_ok); 8], Default::default())
+                .await;
+        let judge_addr = spawn_recording_upstream(
+            vec![http_response(&judge_answer_body("complex")); 4],
+            judge_recorded.clone(),
+        )
+        .await;
+        let (app_state, proxy_addr) =
+            decision_test_app(judge_addr, easy_addr, standard_addr, 1500).await;
+
+        let client = reqwest::Client::new();
+        // New Anthropic turn with block content.
+        let res = client
+            .post(format!("http://{}/v1/messages", proxy_addr))
+            .header("x-session-id", "m1")
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "model": "auto",
+                    "max_tokens": 16,
+                    "system": "You are a coder.",
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "design a distributed database"},
+                            {"type": "image", "source": {"type": "base64", "data": "x"}}
+                        ]
+                    }]
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["content"][0]["text"], "from-anthropic");
+        assert_eq!(
+            judge_recorded.lock().await.len(),
+            1,
+            "an Anthropic new turn must be judged"
+        );
+        let records = app_state.request_log.recent(10);
+        let rec = records
+            .iter()
+            .find(|r| r.endpoint == "messages")
+            .expect("a messages record");
+        assert_eq!(rec.decision.as_ref().unwrap().reason, "judged");
+        assert_eq!(rec.decision.as_ref().unwrap().outcome, "complex");
+
+        // Continuation: tool_result beside a reminder text block.
+        let res = client
+            .post(format!("http://{}/v1/messages", proxy_addr))
+            .header("x-session-id", "m1")
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "model": "auto",
+                    "max_tokens": 16,
+                    "system": "You are a coder.",
+                    "messages": [
+                        {"role": "user", "content": [{"type": "text", "text": "design a distributed database"}]},
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "grep", "input": {}}]},
+                        {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                            {"type": "text", "text": "<system-reminder>do not re-classify</system-reminder>"}
+                        ]}
+                    ]
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            judge_recorded.lock().await.len(),
+            1,
+            "a tool_result plus reminder block must not re-classify"
+        );
+        let records = app_state.request_log.recent(10);
+        assert!(
+            records.iter().any(|r| r.endpoint.as_str() == "messages"
+                && r.decision.as_ref().is_some_and(|d| d.reason == "sticky")),
+            "the Anthropic continuation must be sticky"
         );
     }
 }

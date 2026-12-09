@@ -319,7 +319,10 @@ fixtures, not the protocol.
   provider entry, same `base_url`, short `upstream_timeout_secs`), and a
   per-decision `Semaphore::try_acquire` capping in-flight judge tasks
   (degrade with reason `judge_busy`) so a hang cannot pile tasks up at the
-  new-turn rate. A judge that is slow but answering (past `timeout_ms`, under
+  new-turn rate. `judge_busy` counts toward the consecutive-failure guard:
+  a burst over 64 in-flight judges therefore raises the `/status` problem
+  even while the judge is healthy, which is the intended trade (a queue is
+  also a broken decision path). A judge that is slow but answering (past `timeout_ms`, under
   its upstream timeout) returns `Success` to the breaker forever, so its
   circuit never opens and every judged turn degrades: the consecutive-failure
   degradation counter is the signal that catches it, and it is deliberate

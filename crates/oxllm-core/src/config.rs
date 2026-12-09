@@ -697,6 +697,12 @@ impl Config {
                     cfg.judge
                 )));
             }
+            // Effective-timeout formula: a judge is bounded by its reqwest
+            // per-request timeout (the slowest enabled OpenAI provider in
+            // its pool, in seconds), not by timeout_ms - the decision wait
+            // times out while the attempt keeps running. Warn when that
+            // bound is far above the decision budget: integer math, the
+            // threshold is 4 * timeout_ms / 1000 + 1 seconds.
             if slowest_timeout > 4 * cfg.timeout_ms / 1000 + 1 {
                 tracing::warn!(
                     "Decision judge '{}' effective upstream timeout ({}s) is far \
@@ -1537,8 +1543,8 @@ instructions = "Classify."
 
 [decision.auto.question.criteria]
 standard = "Ordinary work"
-easy = "Factual Q&A"
 complex = "Design decisions"
+easy = "Factual Q&A"
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
         config.validate().unwrap();
@@ -1547,24 +1553,52 @@ complex = "Design decisions"
         let serialized = serde_json::to_string(&body).unwrap();
         let criteria = &serialized[serialized.find("\"criteria\"").unwrap()..];
         let standard = criteria.find("\"standard\"").unwrap();
-        let easy = criteria.find("\"easy\"").unwrap();
         let complex = criteria.find("\"complex\"").unwrap();
+        let easy = criteria.find("\"easy\"").unwrap();
         assert!(
-            standard < easy && easy < complex,
-            "criteria order must be standard, easy, complex; got: {serialized}"
+            standard < complex && complex < easy,
+            "criteria order must be standard, complex, easy (neither sorted nor \
+             reverse-sorted); got: {serialized}"
         );
     }
 
     #[test]
     fn test_decision_question_rejects_unknown_fields() {
+        // `instructions` is intact and an extra key is present: only
+        // deny_unknown_fields can reject this.
         let result: std::result::Result<DecisionQuestion, _> = toml::from_str(
             r#"
-instruction = "typo"
+instructions = "Classify."
+extraneous = "typo"
 [criteria]
 easy = "a"
 "#,
         );
-        assert!(result.is_err(), "a typo'd field must fail loud");
+        assert!(result.is_err(), "an unknown field must fail loud");
+    }
+
+    #[test]
+    fn test_decision_config_rejects_unknown_fields() {
+        // The reserved `[decision.<n>.hysteresis]` table is rejected until
+        // size-scaled hysteresis is implemented.
+        let result: std::result::Result<DecisionConfig, _> = toml::from_str(
+            r#"
+judge = "judge"
+fallback = "easy"
+[outcomes]
+easy = "vm"
+[question]
+instructions = "Classify."
+[question.criteria]
+easy = "a"
+[hysteresis]
+margin = 0.3
+"#,
+        );
+        assert!(
+            result.is_err(),
+            "the reserved hysteresis table must be rejected"
+        );
     }
 
     #[test]

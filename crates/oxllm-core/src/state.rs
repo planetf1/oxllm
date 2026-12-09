@@ -858,6 +858,34 @@ impl DecisionReason {
                 | DecisionReason::BadAnswer
         )
     }
+
+    /// True when a judge was attempted and could not deliver (including
+    /// holding an incumbent): these increment the consecutive-failure
+    /// counter.
+    pub fn is_judge_failure(&self) -> bool {
+        matches!(
+            self,
+            DecisionReason::JudgeFailed
+                | DecisionReason::JudgeTimeout
+                | DecisionReason::JudgeBusy
+                | DecisionReason::BadAnswer
+                | DecisionReason::JudgeFailedHeld
+        )
+    }
+
+    /// True when a judge delivered a usable answer: these reset the
+    /// consecutive-failure counter. Every other reason (sticky, no_input,
+    /// unsupported_endpoint, depth_cap) made no judge attempt and must
+    /// leave it alone, or agent tool traffic would hide a dead judge.
+    pub fn is_judge_success(&self) -> bool {
+        matches!(
+            self,
+            DecisionReason::Judged
+                | DecisionReason::Held
+                | DecisionReason::LowConfidence
+                | DecisionReason::Recovered
+        )
+    }
 }
 
 /// One decision hop's outcome, attached to the request record.
@@ -971,10 +999,10 @@ impl DecisionRuntime {
         if let Some(counter) = self.reason_counters.get(reason.as_str()) {
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if reason.is_degraded() {
+        if reason.is_judge_failure() {
             self.consecutive_degraded
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else {
+        } else if reason.is_judge_success() {
             self.consecutive_degraded
                 .store(0, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1046,7 +1074,8 @@ impl DecisionMemory {
     pub fn get(&self, key: u64) -> Option<DecisionSnapshot> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
-        let clock = inner.clock + 1;
+        inner.clock += 1;
+        let clock = inner.clock;
         let entry = inner.entries.get_mut(&key)?;
         if now.duration_since(entry.last_seen) >= self.ttl {
             inner.entries.remove(&key);
@@ -1069,7 +1098,10 @@ impl DecisionMemory {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         inner.clock += 1;
-        if inner.entries.len() >= self.capacity {
+        // Overwriting an existing key never evicts: at capacity, every
+        // request calls put, and evicting on refresh would churn unrelated
+        // live sessions and scan the map under the mutex each time.
+        if inner.entries.len() >= self.capacity && !inner.entries.contains_key(&key) {
             inner
                 .entries
                 .retain(|_, e| now.duration_since(e.last_seen) < self.ttl);
@@ -1472,11 +1504,29 @@ mod affinity_tests {
             runtime.record_reason(crate::state::DecisionReason::JudgeTimeout);
         }
         assert!(!runtime.degraded_problem());
+        // A non-judge reason (a sticky tool step) must NOT reset the count:
+        // agent traffic would otherwise hide a dead judge.
+        runtime.record_reason(crate::state::DecisionReason::Sticky);
+        assert!(
+            !runtime.degraded_problem(),
+            "sticky must not reset the counter"
+        );
         runtime.record_reason(crate::state::DecisionReason::JudgeTimeout);
         assert!(runtime.degraded_problem());
         // A success resets the consecutive counter.
         runtime.record_reason(crate::state::DecisionReason::Judged);
         assert!(!runtime.degraded_problem());
+        // Holding an incumbent on a judge failure is still a judge failure.
+        for _ in 0..DECISION_DEGRADED_PROBLEM_THRESHOLD {
+            runtime.record_reason(crate::state::DecisionReason::JudgeFailedHeld);
+        }
+        assert!(
+            runtime.degraded_problem(),
+            "judge_failed_held must count toward the problem"
+        );
+        // judge_failed_held is not a degraded *result* (the incumbent
+        // serves), only a judge failure for the counter.
+        assert!(!crate::state::DecisionReason::JudgeFailedHeld.is_degraded());
         // Outcome counters count per outcome.
         runtime.record_outcome("easy");
         runtime.record_outcome("easy");
