@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.38] - 2026-12-09
+
 ### Fixed
 - **Half-open probe permits are released when a request is dropped**: a
   client that disconnected mid-request could leave a provider's circuit
