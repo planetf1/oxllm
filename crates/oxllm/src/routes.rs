@@ -236,6 +236,25 @@ pub async fn get_status(
         /// Skipped when empty, so non-decision routes are unchanged.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         outcome_gaps: Vec<String>,
+        /// Decision routes only: per-outcome and per-reason request counts
+        /// and judge latency, so operators see them without an OTel
+        /// backend. Counts reset on config reload (the runtime is rebuilt).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        decision_stats: Option<DecisionStats>,
+    }
+
+    /// In-process decision counters for one decision route.
+    #[derive(Serialize)]
+    struct DecisionStats {
+        /// Requests served per outcome (zero-count outcomes included).
+        outcomes: std::collections::BTreeMap<String, u64>,
+        /// Requests per decision reason (zero-count reasons omitted).
+        reasons: std::collections::BTreeMap<String, u64>,
+        /// Judge round trips measured, and their latency.
+        judge_count: u64,
+        judge_mean_ms: Option<f64>,
+        judge_p50_ms: Option<u64>,
+        judge_p95_ms: Option<u64>,
     }
 
     /// One thing that needs attention, for the summary view and scripts.
@@ -468,6 +487,28 @@ pub async fn get_status(
                     Some(runtime) => app_state.decision_outcome_gaps(runtime),
                     None => Vec::new(),
                 },
+                decision_stats: app_state.decisions.get(&route_name).map(|runtime| {
+                    let load = |c: &std::sync::atomic::AtomicU64| {
+                        c.load(std::sync::atomic::Ordering::Relaxed)
+                    };
+                    DecisionStats {
+                        outcomes: runtime
+                            .outcome_counters
+                            .iter()
+                            .map(|(k, v)| (k.clone(), load(v)))
+                            .collect(),
+                        reasons: runtime
+                            .reason_counters
+                            .iter()
+                            .map(|(k, v)| (k.to_string(), load(v)))
+                            .filter(|(_, n)| *n > 0)
+                            .collect(),
+                        judge_count: runtime.judge_latency.count(),
+                        judge_mean_ms: runtime.judge_latency.mean(),
+                        judge_p50_ms: runtime.judge_latency.percentile(50.0),
+                        judge_p95_ms: runtime.judge_latency.percentile(95.0),
+                    }
+                }),
                 route: route_name,
             }
         })
@@ -835,6 +876,59 @@ async fn judge_and_choose(
             }
         },
     }
+}
+
+/// The decision chain reached `MAX_DECISION_DEPTH` hops: route to the
+/// fallback of the model about to be entered, and leave the same trail as
+/// every other reason (counters, `RecordDecision`, a decision record). The
+/// record keeps the name of the router the client addressed, so the skip is
+/// attributable in the request log and `oxllm tail`. Config validation caps
+/// chains at the same depth, so this is reachable only if state and config
+/// diverge (for example across a reload); it is a separate function so it
+/// can be driven directly.
+fn depth_capped_routing(
+    runtime: &DecisionRuntime,
+    addressed: Option<&DecisionRecord>,
+    headers: &HeaderMap,
+    telemetry: &TelemetryClient,
+    request_id: &str,
+) -> (String, DecisionRecord) {
+    let target = runtime
+        .outcomes
+        .get(&runtime.fallback_outcome)
+        .cloned()
+        .unwrap_or_else(|| runtime.name.clone());
+    let addressed_name = addressed
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| runtime.name.clone());
+    warn!(
+        request_id = %request_id,
+        "decision chain from '{}' hit the depth cap; routing to '{}'",
+        addressed_name,
+        target
+    );
+    runtime.record_reason(DecisionReason::DepthCap);
+    runtime.record_outcome(&runtime.fallback_outcome);
+    let (trace_id, parent_span_id) = extract_traceparent(headers);
+    telemetry.emit(TelemetryEvent::RecordDecision {
+        name: addressed_name.clone(),
+        outcome: runtime.fallback_outcome.clone(),
+        reason: DecisionReason::DepthCap.as_str().to_string(),
+        judge_duration: None,
+        request_id: request_id.to_string(),
+        trace_id,
+        parent_span_id,
+    });
+    let record = DecisionRecord {
+        name: addressed_name,
+        outcome: runtime.fallback_outcome.clone(),
+        // What the chain was heading for when it was cut off.
+        raw_outcome: addressed.map(|d| d.outcome.clone()),
+        reason: DecisionReason::DepthCap.as_str(),
+        probability: None,
+        judge_ms: None,
+    };
+    (target, record)
 }
 
 /// One decision hop: classify the request (or reuse the session's
@@ -1366,21 +1460,14 @@ async fn proxy_request(
             break;
         };
         if decision_hops >= oxllm_core::config::MAX_DECISION_DEPTH {
-            let fallback = runtime
-                .outcomes
-                .get(&runtime.fallback_outcome)
-                .cloned()
-                .unwrap_or_else(|| route_name.clone());
-            warn!(
-                request_id = %request_id,
-                "decision chain from '{}' hit the depth cap; routing to '{}'",
-                decision_record
-                    .as_ref()
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| route_name.clone()),
-                fallback
+            let (fallback, record) = depth_capped_routing(
+                &runtime,
+                decision_record.as_ref(),
+                &headers,
+                &telemetry,
+                &request_id,
             );
-            runtime.record_reason(DecisionReason::DepthCap);
+            decision_record = Some(record);
             route_name = fallback;
             break;
         }
@@ -2465,8 +2552,11 @@ fn stream_upstream_body(
             let strategy = AdaptivePriorityStrategy {
                 circuit: app_state.circuit,
             };
-            let before = *provider_state.circuit.read().await;
+            // Guard first: the permits travelled here as a plain tuple, and
+            // the circuit read below is an await point. A runtime shutdown
+            // dropping the task there would otherwise strand them.
             let mut held = ProbeGuard::new(provider_state, Some(model_name.as_str()), held);
+            let before = *provider_state.circuit.read().await;
             strategy
                 .feedback_entry(
                     provider_state,
@@ -3516,6 +3606,99 @@ fn with_provider_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The depth-cap path is unreachable through a request while config
+    /// validation holds (it caps chains at the same depth), so the test
+    /// drives `depth_capped_routing` directly with a constructed runtime and
+    /// addressed record, and checks the same trail every other reason leaves:
+    /// counter, `RecordDecision`, and a decision record naming the router
+    /// the client addressed.
+    #[tokio::test]
+    async fn test_depth_cap_leaves_record_counter_and_telemetry() {
+        let mut criteria = serde_json::Map::new();
+        criteria.insert("a".to_string(), serde_json::json!("first"));
+        criteria.insert("b".to_string(), serde_json::json!("second"));
+        let cfg = oxllm_core::config::DecisionConfig {
+            judge: "judge".to_string(),
+            fallback: "b".to_string(),
+            outcomes: std::collections::HashMap::from([
+                ("a".to_string(), "vm-a".to_string()),
+                ("b".to_string(), "vm-b".to_string()),
+            ]),
+            question: oxllm_core::config::DecisionQuestion {
+                instructions: "Classify.".to_string(),
+                criteria,
+            },
+            timeout_ms: 1500,
+            max_chars: 8000,
+            context_tags: Vec::new(),
+            tie_break: Vec::new(),
+            hysteresis_margin: 0.0,
+            temperature: None,
+            min_probability: std::collections::HashMap::new(),
+        };
+        let runtime = DecisionRuntime::from_config("inner", &cfg);
+        let addressed = DecisionRecord {
+            name: "auto".to_string(),
+            outcome: "complex".to_string(),
+            raw_outcome: None,
+            reason: "judged",
+            probability: Some(0.9),
+            judge_ms: Some(12),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let telemetry = TelemetryClient::new(tx);
+
+        let (target, record) = depth_capped_routing(
+            &runtime,
+            Some(&addressed),
+            &HeaderMap::new(),
+            &telemetry,
+            "req-1",
+        );
+
+        // Routes to the capping model's fallback chain.
+        assert_eq!(target, "vm-b");
+        // The record names the router the client addressed, the fallback
+        // outcome that serves, the outcome the chain was heading for, and a
+        // distinct reason.
+        assert_eq!(record.name, "auto");
+        assert_eq!(record.outcome, "b");
+        assert_eq!(record.raw_outcome.as_deref(), Some("complex"));
+        assert_eq!(record.reason, "depth_cap");
+        // Counters.
+        assert_eq!(
+            runtime.reason_counters["depth_cap"].load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            runtime.outcome_counters["b"].load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        // Telemetry.
+        match rx.try_recv().expect("a RecordDecision event") {
+            TelemetryEvent::RecordDecision {
+                name,
+                outcome,
+                reason,
+                request_id,
+                ..
+            } => {
+                assert_eq!(name, "auto");
+                assert_eq!(outcome, "b");
+                assert_eq!(reason, "depth_cap");
+                assert_eq!(request_id, "req-1");
+            },
+            other => panic!("expected RecordDecision, got {other:?}"),
+        }
+
+        // With no addressed record (the cap hit on the first hop), the
+        // capping model names itself.
+        let (_, record) =
+            depth_capped_routing(&runtime, None, &HeaderMap::new(), &telemetry, "req-2");
+        assert_eq!(record.name, "inner");
+        assert_eq!(record.raw_outcome, None);
+    }
 
     /// `proxy_request` parses the body into a `Value`, rewrites `model` and
     /// re-serialises it. Without serde_json's `preserve_order` feature every

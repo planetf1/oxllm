@@ -2509,7 +2509,7 @@ fn format_request_record(rec: &serde_json::Value) -> String {
     if attempts > 1 {
         line.push_str(&format!("  attempt {}", attempts));
     }
-    // Decision routing: which outcome won and why, e.g. `auto->complex (judged 0.71)`.
+    // Decision routing: which outcome won and why, e.g. `auto->complex (judged)`.
     if let Some(decision) = rec["decision"].as_object() {
         let name = decision.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let outcome = decision
@@ -9707,6 +9707,43 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             .expect("the decision route");
         assert_eq!(auto_route["policy"], "decision");
         assert_eq!(auto_route["state"], "ok");
+
+        // The in-process counters are visible in /status next to
+        // outcome_gaps, not only in OTel: per-outcome and per-reason
+        // counts plus judge latency.
+        let stats = &auto_route["decision_stats"];
+        assert!(
+            stats.is_object(),
+            "decision route must carry decision_stats: {auto_route}"
+        );
+        // Two judged new turns (s1 and the keyless one) landed on complex;
+        // the s1 continuation was sticky.
+        assert!(
+            stats["outcomes"]["complex"].as_u64().unwrap() >= 3,
+            "complex served the judged turns and the sticky step: {stats}"
+        );
+        assert_eq!(
+            stats["outcomes"]["easy"], 0,
+            "zero-count outcomes are listed: {stats}"
+        );
+        assert!(stats["reasons"]["judged"].as_u64().unwrap() >= 2, "{stats}");
+        assert!(stats["reasons"]["sticky"].as_u64().unwrap() >= 1, "{stats}");
+        assert!(
+            stats["reasons"].get("judge_timeout").is_none(),
+            "zero-count reasons are omitted: {stats}"
+        );
+        assert!(stats["judge_count"].as_u64().unwrap() >= 2, "{stats}");
+        assert!(stats["judge_mean_ms"].is_number(), "{stats}");
+        assert!(stats["judge_p50_ms"].is_number(), "{stats}");
+        assert!(stats["judge_p95_ms"].is_number(), "{stats}");
+        // Non-decision routes carry no decision_stats.
+        let judge_route = status["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["route"] == "judge")
+            .expect("the judge route");
+        assert!(judge_route.get("decision_stats").is_none());
     }
 
     #[tokio::test]
