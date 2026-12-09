@@ -1,7 +1,8 @@
 # Decision routing (`policy = "decision"`)
 
-Status: design, phase 1. Nothing here is implemented. Reviewer questions are
-collected in [Open questions](#open-questions).
+Status: design, phase 1, revision 2 (after three independent reviews:
+code accuracy, routing semantics, failure modes). Nothing here is
+implemented. Remaining open points are in [Open questions](#open-questions).
 
 ## Summary
 
@@ -15,27 +16,27 @@ reached through an ordinary virtual model pool, and each outcome is an
 ordinary chain.
 
 Clients with no router of their own (scripts, editors, one-shot tools) get
-`model = "auto"` and a sensible tier choice. This is the gateway half of the
-"judge centrally, execute locally" split in pi-smart-router's
-`docs/smart-proxy-design.md`. It is the ~80% solution: branch identity, request
-kind and in-band user overrides stay harness-only (see
-[Header hints](#extension-header-hints-design-only)).
+`model = "auto"` and a sensible tier choice. The judgement is made centrally;
+a harness-side router with more context (branch identity, request kind,
+in-band user overrides) still does better for interactive agent sessions, and
+the two compose: such a harness names an outcome virtual model directly and
+never enters the decision policy. Optional client hints that narrow the gap
+are designed below but not built ([Header hints](#extension-header-hints-design-only)).
 
 ## Config
 
 ### Schema
 
-A decision virtual model needs three things: the policy entry, a (possibly
-empty) `virtual_models` entry so the name resolves like any other, and a
-`[decision.<name>]` table.
+A decision virtual model needs the policy entry, an empty `virtual_models`
+entry so the name resolves like any other, and a `[decision.<name>]` table.
 
 ```toml
 [policies]
 auto = "decision"
 
 [virtual_models]
-# Judge pool: ordinary providers, ordinary failover. Must not be a decision
-# virtual model.
+# Judge pool: ordinary providers, ordinary failover. Dedicated to judging,
+# so its route stats are judge stats.
 judge = [
   { provider = "local-llama", model = "decision-model" },
   { provider = "backup-llama", model = "decision-model" },
@@ -44,31 +45,32 @@ judge = [
 easy     = [{ provider = "small-host", model = "granite-4.0-h-small" }]
 standard = [{ provider = "mid-host",   model = "qwen3-coder" }]
 complex  = [
-  { provider = "big-host",   model = "qwen3-coder-480b" },
-  { provider = "mid-host",   model = "qwen3-coder" },
+  { provider = "big-host", model = "qwen3-coder-480b" },
+  { provider = "mid-host", model = "qwen3-coder" },
 ]
-# The decision virtual model itself has no targets of its own.
+# The decision virtual model has no targets of its own.
 auto = []
 
 [decision.auto]
-judge    = "judge"       # virtual model that serves /v1/systemone
-fallback = "standard"    # outcome used whenever the judge cannot answer
+judge      = "judge"     # virtual model that serves /v1/systemone
+fallback   = "standard"  # the uncertainty bucket: used whenever the judge cannot decide
 timeout_ms = 1500        # judge budget; exceeding it degrades
-min_probability = 0.0    # winner below this => fallback (0 = off)
-max_chars = 8000         # classifier input cap (head + tail kept)
+max_chars  = 8000        # classifier input cap (head + tail kept)
 context_tags = ["context", "system-reminder", "memory"]  # stripped before judging
+tie_break  = ["standard", "complex", "easy"]  # optional; default: fallback first, then criteria order
+hysteresis_margin = 0.2  # challenger must beat incumbent by this (0 = off)
 
 [decision.auto.outcomes]  # outcome name -> virtual model
 easy     = "easy"
 standard = "standard"
 complex  = "complex"
 
-[decision.auto.outcome_min_probability]   # optional per-outcome bars
-complex = 0.5            # weak "complex" argmax degrades to fallback
+[decision.auto.min_probability]  # optional per-outcome bars
+complex = 0.5                    # a weak "complex" argmax goes to fallback
 
 [decision.auto.question]
 instructions = "Classify the software-engineering request in `prompt`."
-[decision.auto.question.criteria]       # ORDER IS LOAD-BEARING
+[decision.auto.question.criteria]   # ORDER IS LOAD-BEARING
 easy     = "Factual Q&A, lookups, trivial one-line edits, status checks"
 standard = "Ordinary features, fixes, reviews, bounded refactors"
 complex  = "Design decisions, cross-cutting changes, hard debugging, architecture"
@@ -77,375 +79,458 @@ complex  = "Design decisions, cross-cutting changes, hard debugging, architectur
 Notes on shape:
 
 - **Why a separate `[decision.<name>]` table.** `[policies]` is a flat
-  `name -> enum` map and stays so (`decision` is a new `PolicyConfig` variant,
-  `RoutingPolicy::Decision` in state). The per-policy payload lives next to it,
-  keyed by the same virtual model name, so existing configs parse unchanged.
-- **Why `auto = []`.** `resolve_route` and `/v1/models` key off
-  `virtual_models`. The existing "has no targets" check is relaxed for
-  virtual models whose policy is `decision`; every other virtual model keeps
-  it. A decision virtual model with targets is rejected (they would never be
-  used, so they are a config mistake).
-- **Outcome names are the keys of `criteria`.** The `outcomes` map must have
-  exactly those keys, and `fallback` must be one of them. The question type is
-  fixed to `choice` (a decision policy needs one winner); the user cannot set
-  `type`.
-- **Defaults.** `timeout_ms = 1500`, `min_probability = 0`, `max_chars = 8000`,
-  `context_tags` as above. `question` is optional: omitted, it defaults to the
-  easy/standard/complex question measured in pi-smart-router
-  (`docs/classifier-eval.md`), and `outcomes` may then be omitted too only when
-  the outcome names equal the target virtual model names. Explicit is
-  preferred; the first implementation requires `outcomes`.
-- **Ordering when parsing the question (load-bearing).** `toml = "0.8"` is
-  currently built without `preserve_order`; whether a `toml::Value` table or a
-  `serde_json::Map` filled from the TOML deserializer keeps document order has
-  to be proved, not assumed. Phase 2 starts with a failing test: parse the
-  example above and assert the serialised `criteria` is `easy, standard,
-  complex`, then also `complex, easy, standard` (a non-alphabetical order). If
-  the `toml` path cannot do it, either enable `toml/preserve_order` or store
-  criteria as an ordered array of `{ name, description }` pairs (the fallback
-  schema). Either way the in-memory form is a `serde_json::Value` built once
-  at state-build time and never rebuilt through a `BTreeMap`.
+  `name -> enum` map (`config.rs:177-206`) and stays so: `decision` is a new
+  `PolicyConfig` variant (`RoutingPolicy::Decision` in state). The per-policy
+  payload sits beside it, keyed by the same name, so existing configs parse
+  unchanged.
+- **Why `auto = []`.** `resolve_route` keys off `virtual_models`
+  (`state.rs:821-834`), so aliases and `server.default_model` can point at
+  `auto` with no change (`default_model = "auto"` is the natural use, and is
+  tested). The "has no targets" check (`config.rs:241-246`) is relaxed only for
+  virtual models whose policy is `decision`; a decision virtual model *with*
+  targets is rejected (they would never be used). A missing `auto = []` gets an
+  actionable error: "add `auto = []` under `[virtual_models]`".
+  The empty entry is not free: `/status` and `/v1/models` must special-case
+  it (see [Status and model listing](#status-and-model-listing)).
+- **Outcome names are the keys of `criteria`.** `outcomes` must have exactly
+  those keys; `fallback`, `tie_break` and `min_probability` keys must be
+  outcome names. The question type is fixed to `choice` (one winner); `type`
+  is not configurable. `question` and `outcomes` are both required in v1; a
+  built-in default question is deferred.
+- **`fallback` is the uncertainty bucket by definition.** Every "can't decide"
+  path lands there (judge failure, low confidence, tie). Pick the outcome that
+  is safe to be wrong with, usually the middle tier.
+
+### Key order (load-bearing)
+
+Reordering a System One question's criteria changes the decision, which is why
+the workspace builds `serde_json` with `preserve_order` (`Cargo.toml:20`, test
+`test_body_rewrite_preserves_key_order`). The TOML side was checked by
+experiment with the locked versions (toml 0.8.23, serde_json 1.0.154,
+non-alphabetical input `standard, easy, complex`):
+
+- TOML deserialised into `serde_json::Value`/`serde_json::Map`: document order
+  **kept** (serde_json's `preserve_order` map).
+- TOML into `toml::Value`: **sorted** alphabetically (toml is built without
+  `preserve_order`).
+- Into `HashMap`: unordered.
+
+So `question` is typed as `serde_json::Map<String, serde_json::Value>` in the
+config struct, built once at state-build time and spliced into each judge body
+by clone. Never `toml::Value`, `HashMap` or `BTreeMap`. Phase 2 starts with a
+test that parses a non-alphabetical criteria table from TOML and asserts the
+serialised judge body keeps it.
 
 ### Validation (fail loud at load)
 
-All in `Config::validate`, beside the existing virtual-model reference check:
+In `Config::validate`, beside the existing virtual-model reference check:
 
-1. `policies.<n> = "decision"` requires `[decision.<n>]`, and
-   `[decision.<n>]` requires the policy; `n` must be in `virtual_models`.
-2. `judge`, every `outcomes` value, and `fallback` must be defined virtual
-   models.
-3. `judge` must not be a decision virtual model, and must not equal `n`.
-4. `outcomes` keys equal `question.criteria` keys; `fallback` is an outcome
-   name; `outcome_min_probability` keys are outcome names, values in `[0,1]`;
-   `min_probability` in `[0,1]`; `timeout_ms` in `1..=60000`; `max_chars >= 1`.
-5. `fallback`'s virtual model must *not* be a decision virtual model. This
-   guarantees the degraded path always terminates without another judge call.
-6. **Recursion.** The decision edges (`n -> outcome targets`, `n -> fallback`)
-   are added to the graph that `check_virtual_model_references` already walks
-   (three-colour DFS, cycle report, `MAX_VIRTUAL_MODEL_DEPTH`). Direct
-   self-reference (`outcomes.easy = "auto"`) is a one-node cycle and reports
-   `auto -> auto`. Decision -> decision chains are allowed (a `complex` outcome
-   may itself be a decision virtual model that sub-classifies) as long as they
-   are acyclic and within the depth cap. The `judge` edge is *not* followed
-   (it is a different request type), but rule 3 keeps it out of the graph's
-   decision nodes.
-7. `[decision.*]` with unknown keys fails (`deny_unknown_fields`), like a typo
-   should.
+1. `policies.<n> = "decision"` requires `[decision.<n>]` and an empty
+   `virtual_models.<n>`; `[decision.<n>]` requires the policy.
+2. `judge`, every `outcomes` value and `fallback`'s target must be defined
+   virtual models (aliases are not resolved here; the error says so).
+3. `judge` must not be a decision virtual model and must not equal `n`. Its
+   pool must contain at least one enabled provider with `api = "openai"`
+   after flattening (`SYSTEMONE_SPEC.api` is OpenAI, `routes.rs:1615-1623`).
+4. Key sets as above; probabilities and `hysteresis_margin` in `[0,1]`;
+   `timeout_ms` in `1..=10000`; `max_chars >= 1`; `context_tags` entries
+   non-empty and free of `<`, `>` and whitespace.
+5. `fallback`'s virtual model must not be a decision virtual model, so the
+   degraded path never makes another judge call.
+6. **Recursion.** Decision edges (`n -> every outcome target`) join the graph
+   that `check_virtual_model_references` already walks (three-colour DFS with
+   cycle report, `config.rs:384-436`). Direct self-reference
+   (`outcomes.easy = "auto"`) is a one-node cycle and reports `auto -> auto`.
+   Decision → decision chains (a `complex` outcome that sub-classifies) are
+   allowed, acyclic, and capped at **`MAX_DECISION_DEPTH = 3` decision hops at
+   config time**, much tighter than `MAX_VIRTUAL_MODEL_DEPTH = 16`
+   (`config.rs:369`). The `judge` edge is not followed: it is a different
+   request type, and rule 3 keeps decision nodes out of it.
+7. A decision virtual model may not be the target of a `virtual = "…"`
+   reference: it has no static targets to splice. New explicit rule, since
+   today's check would accept it and flatten it to nothing.
+8. Unknown keys in `[decision.*]` fail (`deny_unknown_fields`).
 
-`flatten_virtual_models` is unchanged: decision virtual models flatten to
-nothing, and `virtual = "auto"` references from another virtual model are
-rejected (a decision virtual model cannot be spliced as a static group;
-validation reports it).
+`flatten_virtual_models` is unchanged: an empty target list flattens to an
+empty vec (`config.rs:460-478`).
 
 ## Request flow
 
-The hook sits in `proxy_request` (`crates/oxllm/src/routes.rs`) immediately
-after `route_name` is resolved and before `resolve_candidates_for`. Everything
-downstream (affinity, circuit breaking, failover, accounting) then sees an
-ordinary virtual model, so the final route record names the outcome chain that
+The hook sits in `proxy_request` (`routes.rs`) immediately after `route_name`
+is resolved (`routes.rs:838-859`) and before `resolve_candidates_for`
+(`routes.rs:871-887`); that is the only slot where an empty `auto` works.
+Everything downstream (affinity, breakers, failover, accounting) then sees an
+ordinary virtual model, and the final record names the outcome chain that
 served the request.
 
 ```
 route = resolve_route(model)
-depth = 0
-while policy(route) == Decision and depth < MAX_DECISION_DEPTH:   # 3
-    route, info = decide(route)        # may call the judge
-    depth += 1
-if policy(route) == Decision:          # cap hit, only possible after a reload
-    route = decision_cfg(route).fallback   # a non-decision VM (rule 5)
+hops = 0
+while policy(route) == Decision:          # validated to <= 3 hops
+    route, record = decide(route)         # may call the judge
+    hops += 1
+    if hops == MAX_DECISION_DEPTH and policy(route) == Decision:
+        route = fallback_of(previous)     # defensive only; validation prevents it
 ... existing candidate resolution, ordering, failover on `route` ...
 ```
 
-`decide(route)`:
+### `decide(route)`
 
-1. **Endpoint gate.** Only `chat/completions` and `messages` (the two
-   endpoints with a `messages` array). `completions`, `embeddings`, `responses`,
-   `systemone` and the rest go straight to `fallback` with reason
-   `unsupported_endpoint` and no judge call.
-2. **Request kind from wire shape** (`classify_kind(payload)`):
-   - `new_turn`: the last message has role `user` and carries text that is
-     not purely tool results. For Anthropic bodies, a last `user` message whose
-     content blocks are all `tool_result` is a continuation.
-   - `continuation`: last role `tool`/`assistant`, or an Anthropic
-     `tool_result`-only user message.
-   - `unknown`: no messages, unparsable. Treated as continuation.
-3. **Session key** from the existing `session_key()` (header
-   `x-session-id`, then `prompt_cache_key`, then Anthropic
-   `metadata.user_id`). Not duplicated; the helper is reused as is.
-4. **Incumbent lookup** in a new `DecisionMemory` (below).
-5. **Choose the outcome:**
-
-   | kind | session key | incumbent | action |
-   |---|---|---|---|
-   | new_turn | any | any | classify; apply [selection](#selection) |
-   | continuation | yes | yes | reuse incumbent, no judge call (`sticky`) |
-   | continuation | yes | no | classify the last genuine user text once, store it (`recovered`) |
-   | continuation | no | n/a | `fallback`, no judge call (`keyless_continuation`) |
-
-   A "genuine user text" for recovery is the last `user` message with
-   non-tool-result text, found by scanning backwards.
-6. **Store** the chosen outcome (and probability vector) against the session
-   key after a classification. A degraded (fallback) result is stored too,
-   marked `degraded`, so a continuation does not retry a dead judge on every
-   tool step; the next new turn tries the judge again.
-7. Resolve the outcome through `outcomes` to the target virtual model name and
-   return it with the decision record for telemetry.
+1. **Endpoint gate.** Only `chat/completions` and `messages` (the endpoints
+   with a `messages` array). Others go to `fallback` with reason
+   `unsupported_endpoint`, no judge call.
+2. **Strip context first.** Every text span used below has `context_tags`
+   blocks removed (see [Classifier input](#classifier-input)).
+3. **Request kind from wire shape** (`classify_kind`):
+   - Find the *last genuine user message*: role `user`, with non-empty text
+     after stripping, and not made only of `tool_result` blocks. OpenAI
+     `system`/`developer` messages never count as user text. String and array
+     `content` are both handled (text parts concatenated).
+   - `continuation` if **any** `tool_result` block, or **any** `role: tool`
+     message, appears after that message, or in it. A `<system-reminder>` text
+     block appended beside tool results therefore does not make a new turn,
+     and neither does a `user` message a client injects after tool messages.
+   - `continuation` also when the last message is `assistant` (prefill).
+   - `new_turn` when the last genuine user message is the last message.
+   - `no_input` when there is no genuine user message at all (system-only,
+     empty `messages`, image-only turn).
+4. **Memory key** (see [Session memory](#session-memory)): decision name +
+   session key (when present) + conversation fingerprint.
+5. **Choose:**
+   - `new_turn` → classify, then [selection](#selection) with the incumbent
+     (if any) for hysteresis. Judge failed → keep the incumbent when there is
+     one (reason `judge_failed_held`), else `fallback`.
+   - `continuation` with an incumbent → reuse it, no judge call (`sticky`).
+   - `continuation` without one → classify the last genuine user text once
+     and store it (`recovered`). This covers assistant prefill on a first
+     request too.
+   - `no_input` → incumbent if any (`sticky`), else `fallback` (`no_input`).
+6. **Store** the outcome against the memory key, with its probability vector.
+   A degraded result with no incumbent to hold is stored as `degraded` (no
+   vector), so tool steps after a dead judge do not retry it; the next new
+   turn tries again. Concurrent requests on one key: last writer wins.
+7. Resolve the outcome through `outcomes` and return the target with the
+   decision record.
 
 Explicit overrides need no code: a client that names an outcome virtual model
-directly (`model = "complex"`) never enters a decision virtual model, so no
-classification occurs. The header-hint extension adds the same for `auto`.
+(`model = "complex"`) never enters the policy.
+
+**Known wire-shape limits** (no client cooperation can fix these):
+
+- A compaction or summary request ("summarise this conversation") looks like a
+  new turn and will be judged. Harmless for routing (it costs a judge call),
+  and compaction rewrites history, so the fingerprint changes anyway and the
+  next turn classifies fresh, which is the right moment to switch: the prompt
+  cache is already dead.
+- Side requests (title generation and the like) share the session key. The
+  fingerprint keeps them from overwriting the main conversation's incumbent
+  when their system prompt or first message differs; when both are identical
+  they collide. Documented, not solved.
 
 ### Classifier input
 
-- Text of the last genuine user message: a string `content`, or the
-  concatenation of `text` parts (images are not sent to the judge; Anthropic
-  `text` blocks likewise).
-- Injected context is stripped before judging. Blocks wrapped in any
-  `context_tags` element (`<context …>…</context>`, `<system-reminder>`,
-  `<memory>`) are removed by a small non-regex scanner (case-sensitive tag
-  names, nested and unterminated tags handled: unterminated strips to the end).
-  This ports the pi-smart-router finding: an unmarked 5.5k memory block moved
-  a trivial prompt from easy 0.91 to complex 0.45. If nothing remains after
-  stripping, fall back to the unstripped text.
-- Capped at `max_chars`, keeping the head and tail with an elision marker in
-  the middle (instructions often sit at the end of a long paste).
-- Empty text -> `fallback`, reason `empty_input`.
+- Text of the last genuine user message (images are not sent).
+- `context_tags` blocks (`<context …>…</context>`, `<system-reminder>`,
+  `<memory>`) are removed by a small non-regex scanner: case-sensitive tag
+  names, attributes allowed, nesting handled, an unterminated block strips to
+  the end. Harnesses and memory plugins inject large context blocks into the
+  user turn; a small judge rates the injected block instead of the question if
+  it is left in. If stripping removes everything, the message is not a genuine
+  user message (step 3).
+- Capped at `max_chars`, keeping head and tail with an elision marker in the
+  middle (instructions often sit after a long paste). This bounds the judge
+  body regardless of `max_body_bytes`.
 
 ### The judge call
 
-`decide` builds a System One body and sends it **through the existing
-`proxy_request` path** with the systemone spec rather than writing a second
-dispatcher or looping back over HTTP:
+Body, confirmed against a live System One endpoint (llama.cpp-style
+`/v1/systemone`, a public Granite decision model, about 180 ms warm):
 
 ```json
 {"model": "<judge vm>", "state": {"prompt": "<text>"},
- "questions": {"tier": { "type": "choice", "instructions": "...", "criteria": {...} }}}
+ "questions": {"tier": {"type": "choice", "instructions": "...", "criteria": {"easy": "...", "standard": "...", "complex": "..."}}}}
 ```
 
-- The question object is cloned from the pre-built ordered `Value` and
-  spliced into the body by key; the body is serialised with
-  `serde_json::to_vec` (`preserve_order`). No code path re-parses it into a
-  sorted map.
-- The inner call reuses everything: model rewrite per target, per-provider
-  and per-model circuit breaking, failover across the judge pool, request
-  log and telemetry (endpoint `systemone`, route = the judge virtual model,
-  `request_id` = `<outer id>.judge`). The judge's own cost is therefore visible
-  in `tail` as its own row.
-- Because `proxy_request` is async and now (indirectly) calls itself, the
-  inner call is `Box::pin`ned. The judge request carries no client headers, so
-  client auth, `x-session-id` and traceparent are not forwarded to the judge.
-  (traceparent could be forwarded later to link spans; deferred.)
-- `tokio::time::timeout(timeout_ms)` wraps the call. On timeout the inner
-  future is dropped. Whether dropping mid-attempt leaves provider counters or a
-  half-open probe permit consistent needs checking in phase 2 (the existing
-  code releases probe permits through `release_probes`); see open question 3.
-- Response parse: `answers.tier.choice` (string) and
-  `answers.tier.probabilities` (map). Missing or non-choice answer, a choice
-  not in `outcomes`, a non-2xx status, or non-JSON is `bad_answer`.
+Answer: `answers.tier.{type: "choice", choice, probabilities: {..}, confidence}`.
+The array-shaped bodies in oxllm's existing systemone tests are pass-through
+fixtures, not the protocol.
+
+- The question object is cloned from the pre-built ordered map; the body is
+  serialised with `serde_json::to_vec`. No path re-sorts it.
+- **Dispatch by re-entering `proxy_request`** with `SYSTEMONE_SPEC`: it takes
+  owned `Bytes` and returns an axum `Response` (`routes.rs:779-786`), the
+  non-streaming success path returns a buffered body, and reading it back with
+  `axum::body::to_bytes` is cheap. This reuses model rewrite, breakers,
+  failover, request log and telemetry. `Box::pin` breaks the async recursion.
+  The judge request gets an empty `HeaderMap`: no client auth, session key or
+  traceparent is forwarded, and the `/v1/*` auth middleware is not in the path
+  because the call is direct. Its `request_id` is `<outer id>.judge`.
+- **Run it in a spawned task; time out the wait, never the task.** Dropping a
+  `proxy_request` future mid-attempt leaks a HalfOpen probe permit: the permit
+  lives in a local (`held`, `routes.rs:1007`) and is released only by the
+  feedback paths (`router.rs:335-400`); a stuck permit makes `admit` return
+  `Skip` forever in HalfOpen (`router.rs:196-202`), idle decay only revives
+  `Open`, and reload carries the permit across (`main.rs:706`). Request
+  counters also skew. So `decide` does
+  `tokio::spawn(judge)` and `tokio::time::timeout(timeout_ms, handle)`: on
+  timeout the request proceeds on the degraded path while the task finishes
+  normally and runs its breaker feedback. The task is bounded by the judge
+  providers' own upstream timeouts. A client disconnect drops only the outer
+  handler, not the spawned judge.
+- **Pre-existing bug, out of scope here:** the same permit leak happens today
+  whenever a client disconnects mid-attempt and axum drops the handler future.
+  A drop guard on `held` fixes both; it should be its own issue and PR, ahead
+  of or alongside this work.
+- **Dead judge cost.** When every judge provider's circuit is open,
+  `proxy_request` returns at once, so a dead judge does not cost each new turn
+  the full `timeout_ms`; only a hung, not-yet-tripped judge does, and the
+  existing first-byte timeout opens its circuit immediately.
+- **Judge 4xx and the breaker.** For OpenAI-format, non-stateful endpoints a
+  4xx is a `ModelError` and counts against the provider's circuit
+  (`routes.rs:1354-1360` passes 4xx through only for Anthropic or stateful
+  specs). Accepted: the judge body is bounded and generated by oxllm, so a 4xx
+  means misconfiguration (wrong model name, endpoint that does not speak
+  System One), and opening the judge circuit is the right reaction. The
+  operator sees it through the loud signal below.
+- **Parse.** Missing answer, non-`choice` type, `choice` not an outcome,
+  missing or non-numeric `probabilities`, non-2xx or non-JSON → `bad_answer`.
+  `confidence` is recorded but not used in v1.
 
 ### Selection
 
 A pure function, unit-tested without I/O:
 
 ```
-choose(probs, cfg, incumbent) -> (outcome, reason)
+choose(probs, cfg, incumbent: Option<&Incumbent>) -> Choice { outcome, raw_outcome, reason }
 ```
 
-- Argmax of `probabilities` over the configured outcomes. Ties resolve to
-  `fallback` (the middle-tier-as-uncertainty rule from pi-smart-router: a tie
-  must not escalate or under-serve).
-- If the winner's probability is below `min_probability`, or below its
-  `outcome_min_probability`, the result is `fallback` with reason
-  `low_confidence`. As in pi-smart-router, a suppressed escalation lands on the
-  fallback even if a cheaper outcome scored higher, because under-serving past
-  the middle bucket is the direction the tie-break already refuses.
-- **Hysteresis hook (stretch, designed not built).** `choose` takes
-  `incumbent: Option<&Incumbent>` (outcome and its last probability vector).
-  v1 ignores it beyond the stickiness table above. The stretch version
-  requires a challenger to beat the incumbent's *current* probability by
-  `margin` before switching; the margin can grow with prompt size, as in
-  pi-smart-router, because a switch discards the upstream prefix cache.
-  Config slot reserved: `[decision.<n>.hysteresis]` (`base_margin`,
-  `per_mtokens`, `max_margin`), rejected as "not yet supported" if present, so
-  adding it later is not a silent behaviour change.
+1. `raw_outcome` = argmax over the configured outcomes. Exact ties resolve by
+   `tie_break` order among the tied outcomes only (default: `fallback` first,
+   then criteria order).
+2. **Bar.** If `raw_outcome` has a `min_probability` and its probability is
+   below it, the outcome is `fallback`, reason `low_confidence`. When
+   `raw_outcome` is already `fallback` the bar is a no-op (not counted).
+3. **Hysteresis (v1, simple).** With a non-degraded incumbent whose outcome
+   differs from the result and `hysteresis_margin > 0`: switch only if
+   `probs[result] - probs[incumbent] >= margin`, both read from the *current*
+   vector; otherwise hold, reason `held`. Every switch moves the session to a
+   different chain and discards the upstream prompt cache, which dominates
+   agent-session cost, so the default is on (0.2). A degraded incumbent counts
+   as no incumbent.
+4. **Stretch, hook only.** A margin that grows with prompt size (estimated
+   from body length, bytes/4, needing no client header) and a zero margin
+   right after a detected compaction. `choose` already takes the incumbent; it
+   gains an `estimated_tokens` argument. Config slot reserved
+   (`[decision.<n>.hysteresis]`, rejected as "not yet supported" if present).
 
-## Session stickiness: `DecisionMemory`
+## Session memory
 
-Same shape and limits as `SessionAffinity` (std `Mutex`, bounded
-LRU `VecDeque`, TTL, never held across `.await`), storing
-`(session_key, decision_name, outcome, degraded, last_seen)`. The key includes
-the decision virtual model name so one session can use two `auto` models
-independently. Capacity 4096, TTL 1 hour (a decided turn ends long before
-that; the TTL only bounds memory and staleness). The lock-free hot-path rule
-in `CLAUDE.md` concerns the circuit-breaker probe permit; this map is touched
-once per request in a short critical section like `SessionAffinity`, and
-nothing here touches `probe_in_flight`.
+`DecisionMemory` stores
+`key -> (outcome, probabilities | degraded, last_seen)`.
 
-Interaction with provider affinity: unchanged and orthogonal. After the
-outcome virtual model is chosen, `ordered_candidates` pins the session to a
-provider *within* that chain. A tier change moves to a different chain and
-re-pins, which is exactly the cache-switch cost hysteresis exists to limit.
-
-Hot reload (SIGHUP): `DecisionMemory` lives in `AppState` like
-`session_affinity`; the reload path rebuilds config-derived state, so
-incumbents are dropped on reload (a session re-classifies on its next turn).
-Acceptable and documented; carrying them across is deferred.
+- **Key** = decision name + session key (when present) + conversation
+  fingerprint. The session key is the existing `session_key()` helper
+  (`routes.rs:584-608`): the configurable `session_affinity_header` (default
+  `x-session-id`), then the body's `prompt_cache_key`, then Anthropic
+  `metadata.user_id`. The fingerprint is a 64-bit hash of the first system
+  message text and the first user message text (raw, unstripped), so it is
+  stable across a linear conversation and changes on compaction.
+- **Keyless clients get stickiness too.** Without a session key the
+  fingerprint alone is the key. Scripts and editors (the target audience) often
+  send no key; without this, a keyless agent loop's tool steps would split
+  from the judged turn start onto `fallback`. Two keyless clients with an
+  identical system prompt and first message share an incumbent; acceptable
+  for a routing hint.
+- **Structure.** `HashMap<u64, Entry>` behind a std `Mutex` (key hashed once,
+  no `String` allocation per lookup), with a recency stamp; eviction of stale
+  and least-recent entries happens on insert when over capacity, not on every
+  lookup. Capacity 4096, TTL 1 hour. Held for O(1) work per request, never
+  across `.await`. The `CLAUDE.md` lock-free rule concerns the breaker's
+  `probe_in_flight` permit, which this never touches.
+- **Provider affinity** is unchanged and orthogonal: after the outcome chain is
+  chosen, `ordered_candidates` pins the session to a provider within it.
+- **Reload.** `build_app_state(config, Some(&previous))` carries
+  `session_affinity`, route stats, the request log and provider health across
+  SIGHUP (`main.rs:706-716, 775-815`). `DecisionMemory` is carried the same way,
+  so a reload does not force every live session to re-classify and pay a
+  cache switch. Entries whose outcome no longer exists in the new config are
+  ignored on lookup.
 
 ## Failure modes
 
-The invariant: **a judge failure never fails the user request.** Every path
-below ends at `fallback`, which is a validated non-decision virtual model.
+Invariant: **a judge failure never fails the user request.** The user
+request can still fail for the reasons any request can (the chosen chain, or
+the fallback chain, exhausted), but never *because of the judge*.
 
-- **Judge pool down / circuit open / all providers failed:** inner
-  `proxy_request` returns a non-2xx; reason `judge_failed`. No retry of the
-  judge by the decision layer (the pool already failed over).
-- **Timeout:** `judge_timeout`.
-- **Garbage answer, unknown choice, missing probabilities:** `bad_answer`.
-- **Low confidence / tie:** `low_confidence` (not a judge failure, but a
-  degradation of the decision to the fallback; counted separately).
-- **Empty input / unsupported endpoint / keyless continuation:** `empty_input`,
-  `unsupported_endpoint`, `keyless_continuation`.
-- **Outcome chain exhausted** (chosen virtual model's providers all down or
-  incompatible with the endpoint api): the existing 502/400 behaviour of that
-  chain. No automatic spill to `fallback` in v1 (see open question 4).
-- **Config invalid at reload:** the existing keep-previous-config reload
-  behaviour; the new validation rules are part of `validate`.
-- **Judge latency tax:** a judged turn pays up to `timeout_ms` before the real
-  call starts. Median warm Kev-class latency is ~100-200 ms; the cap bounds the
-  worst case. Streaming responses are unaffected after the decision.
+- **Judge pool down, circuits open, all providers failed:** `judge_failed`;
+  hold the incumbent if any, else `fallback`.
+- **Timeout:** `judge_timeout`; same. The judge task keeps running to
+  completion so breaker state stays correct.
+- **Unusable answer:** `bad_answer`; same.
+- **Low confidence:** `low_confidence` (a decision, not a judge failure;
+  counted separately).
+- **No input / unsupported endpoint:** `no_input`, `unsupported_endpoint`.
+- **Client disconnect during the judge:** the spawned judge task completes; the
+  user request is gone; nothing leaks.
+- **Outcome chain exhausted or wrong wire format** (an Anthropic-only chain
+  hit through `/v1/chat/completions`): that chain's existing 502/400. Load-time
+  warning (not error) when an outcome chain has no provider for one of the two
+  supported formats. No spill to `fallback` in v1 (open question 2).
+- **Latency tax:** a judged new turn waits up to `timeout_ms` before the real
+  call starts; for streaming this lands in time-to-first-token. Warm judges
+  answer in roughly 100–200 ms; a cold model load (1–2 s) can exceed the
+  default and degrade the first turn after idle, which is acceptable.
+  Continuations pay nothing.
+- **Silent degradation guard.** A misconfigured judge would otherwise route
+  everything to `fallback` while looking healthy. Per decision model, an
+  `AtomicU32` counts consecutive degraded judge attempts (reset on success);
+  at 5 or more, `/status` adds a problem `decision auto degraded: N
+  consecutive judge failures (last: judge_timeout)` and health reads
+  `degraded`. Lock-free, no window bookkeeping.
+
+## Status and model listing
+
+An empty `auto = []` would otherwise read as broken: `RouteSummary` computes
+`0 of 0 available` → state `down` (`routes.rs:405-413`), the problems list
+reports the route down (`routes.rs:431-437`), overall health becomes `down`
+(`routes.rs:497-501`), and `/v1/models` hides it because it needs a healthy
+target (`routes.rs:72-105`). So decision virtual models are special-cased:
+
+- `policy` reports `"decision"`.
+- Availability is that of the **fallback chain** (the one chain the policy can
+  always reach): `ok` / `degraded` / `down` mirror it. `targets` counts the
+  outcome chains.
+- `/v1/models` lists the decision model when its fallback chain is healthy.
+- The degradation guard above adds its own problem line.
 
 ## Telemetry
 
-Existing machinery only; no new subsystem.
+Existing machinery only.
 
-1. **`RequestRecord`** (ring buffer behind `/status` and `oxllm tail`) gains
-   one optional field, `decision: Option<DecisionRecord>`, skipped when
-   `None` (`serde(skip_serializing_if)`), so records for all other requests and
-   any consumer of the JSON are unchanged:
-   `{ name, outcome, reason, probability, judge_ms }` where `reason` is one of
-   `judged | sticky | recovered | low_confidence | judge_failed |
-   judge_timeout | bad_answer | empty_input | unsupported_endpoint |
-   keyless_continuation`. `route` stays the *outcome* chain that served the
-   request; `decision.name` records the entry point (`auto`).
-2. **`Counters`** gets a per-decision-model block, reachable from the same
-   `route_stats` family (keyed by decision name): `decision_outcomes` (map
-   outcome -> `AtomicU64`, fixed at state-build from the config so the hot path
-   does no allocation or locking), `decision_degraded` (`AtomicU64` per reason
-   class), and a `judge_latency` `Histogram` (existing type, so
-   `oxllm status` gets mean/percentiles for free). The `status` JSON adds
-   them under each virtual model that has a decision policy; `oxllm status
-   --detail targets` renders `auto: easy 41  standard 17  complex 6  | degraded
-   3 (judge_timeout 2, low_confidence 1) | judge p50 148ms p95 410ms`.
-3. **OTel** (`TelemetryEvent`): one new variant
-   `RecordDecision { name, outcome, reason, judge_duration, request_id,
-   trace_id, parent_span_id }` and in the worker a counter
-   `llm_proxy.decision.outcomes` (attributes `decision`, `outcome`, `reason`)
-   and histogram `llm_proxy.decision.judge.duration`, following the existing
-   `llm_proxy.*` names. The judge's own HTTP round trip is already an ordinary
+1. **`RequestRecord`** (ring behind `/status` and `oxllm tail`) gains
+   `decision: Option<DecisionRecord>` with `skip_serializing_if = "Option::is_none"`.
+   `RequestRecord` is serialise-only and `tail`/`status` read fields by name
+   with defaults (`main.rs:1924-1939, 2465-2475`), so existing consumers are
+   unaffected. Fields: `name`, `outcome`, `raw_outcome`, `reason`,
+   `probability` (of `outcome`), `judge_ms`. `reason` is one of `judged |
+   held | sticky | recovered | low_confidence | judge_failed |
+   judge_failed_held | judge_timeout | bad_answer | no_input |
+   unsupported_endpoint | depth_cap` (+ `forced` with header hints). `route`
+   stays the outcome chain that served the request. `oxllm tail` shows
+   `auto→complex (judged 0.71)` beside the route.
+2. **Judge rows.** The judge call's own record has endpoint `systemone`, route =
+   the judge virtual model, `request_id` `<outer>.judge`. Its `error` field
+   would normally hold the upstream error body (`routes.rs:1377`), which can
+   echo the prompt; for judge calls it is replaced by the status code and a
+   fixed reason string. A dedicated judge virtual model keeps judge traffic
+   out of any user-facing systemone route's stats.
+3. **Counters** per decision model, keyed like `route_stats`: per-outcome
+   `AtomicU64`s fixed at state-build from the config (no allocation or locking
+   on the hot path), per-reason degradation counters, the consecutive-failure
+   counter, and a `judge_latency` `Histogram` (existing type: mean and
+   percentiles for free). `oxllm status --detail targets` renders
+   `auto: easy 41  standard 17  complex 6 | held 4 | degraded 3 (judge_timeout 2, bad_answer 1) | judge p50 148ms p95 410ms`.
+4. **OTel.** One new `TelemetryEvent::RecordDecision { name, outcome, reason,
+   judge_duration, request_id, trace_id, parent_span_id }`; the worker adds a
+   counter `llm_proxy.decision.outcomes` (attributes `decision`, `outcome`,
+   `reason`, all config-bounded) and a histogram
+   `llm_proxy.decision.judge.duration`, following the existing `llm_proxy.*`
+   names. The judge's HTTP round trip is already an ordinary
    `RecordTransaction` (operation `systemone`).
-4. The decision is also logged at `debug` with the probability vector rounded
-   to two decimals, never the prompt text (prompts do not enter logs or
-   telemetry).
+5. **No prompt text** in logs, records or telemetry: the `debug` log line holds
+   the probability vector rounded to two decimals, and the `bad_answer` path
+   logs the parse failure kind, never the judge body.
 
 ## Recursion guard (summary)
 
-- **Config time:** self-reference and any decision/virtual cycle rejected with
-  the cycle path; depth bounded by the existing `MAX_VIRTUAL_MODEL_DEPTH`;
-  judge may not be a decision virtual model; fallback may not be one.
-- **Request time:** `MAX_DECISION_DEPTH = 3` loop (not recursion) in the
-  routing hook. Reaching the cap routes to that model's validated non-decision
-  fallback, counted as a degradation `depth_cap`.
-- Judge call re-enters `proxy_request` with the systemone spec, which has no
-  decision hook, so it cannot recurse into another decision.
+- **Config time:** cycles (including `auto -> auto`) rejected with their path;
+  decision hops capped at 3; judge and fallback may not be decision models;
+  decision models may not be `virtual =` targets.
+- **Request time:** a loop, not recursion, with the same cap as a defensive
+  backstop (`depth_cap`, routes to the last model's fallback).
+- The judge call re-enters `proxy_request` with the systemone spec, which has
+  no decision hook, so it cannot recurse into another decision.
 
-## Tests planned for phase 2 (unit, no network)
+## Phase 2 plan and tests
 
-- Config: round-trip the example; criteria order preserved through parse and
-  body serialisation (the load-bearing test, with a non-alphabetical order);
-  each validation rule above has a rejecting case, including the `auto -> auto`
-  self-reference and a three-node cycle.
-- `classify_kind` for OpenAI and Anthropic shapes (tool result, assistant
-  last, mixed content).
-- Context stripping: wrapped block removed, nested, unterminated, nothing
-  left.
-- `choose`: argmax, tie -> fallback, below `min_probability`, per-outcome bar.
-- `DecisionMemory`: TTL, LRU eviction, key includes decision name.
-- Flow with a stub judge (the existing test harness spins stub upstreams, as
-  the systemone and failover tests do): judge up, judge returns 500, judge
-  hangs past `timeout_ms`, bad answer; assert the request is served by the
-  expected outcome chain and the `RequestRecord.decision` fields; continuation
-  reuses the incumbent with zero judge calls (stub call counter).
-- A live smoke test against a local System One endpoint is manual and not part
-  of `cargo test`.
+Ordered so each step is verified before the next (unit tests unless noted; no
+network):
+
+1. Key order: TOML criteria in non-alphabetical order survive parse and judge
+   body serialisation.
+2. Config: example round-trips; each validation rule has a rejecting case
+   (self-reference, three-node cycle, four decision hops, judge without an
+   openai provider, `virtual = "auto"`, decision model with targets, missing
+   `auto = []`); `default_model = "auto"` and an alias to `auto` accepted.
+3. `classify_kind`: OpenAI and Anthropic shapes, parallel tool results, text
+   block beside `tool_result`, user message injected after tool messages,
+   assistant prefill, system-only, image-only, string vs array content.
+4. Context stripping: wrapped, attributed, nested, unterminated, all-context.
+5. `choose`: argmax, ties among a subset, bar below/above, bar on fallback is
+   a no-op, hysteresis hold and switch, degraded incumbent ignored.
+6. `DecisionMemory`: TTL, capacity eviction, key separation by decision name,
+   session key and fingerprint; carried across a reload.
+7. Flow with stub judges (the existing stub-upstream harness): judge up; 500;
+   hangs past `timeout_ms` (assert the user is served by `fallback` *and* the
+   judge provider's probe permit is released afterwards); bad answer;
+   continuation reuses the incumbent with zero judge calls (stub call
+   counter); keyless continuation sticky via fingerprint; record fields.
+8. Status: a decision model reports its fallback chain's state; gateway
+   health is `ok` with a healthy fallback; listed in `/v1/models`; the
+   degradation problem appears after 5 consecutive failures.
+9. Live smoke test against a local System One endpoint: manual, not in
+   `cargo test`.
 
 ## Extension: header hints (design only)
 
-The companion plugin may send simple context headers. Nothing is parsed in v1.
-The hook points are chosen so this adds code, not structure:
+A companion harness plugin may send simple context headers. Nothing is parsed
+in v1; the hook points add code, not structure:
 
 - **Request kind.** `classify_kind(payload)` becomes
-  `classify_kind(headers, payload)`: a header value (`new_turn`,
-  `continuation`, `cache_warm`, `compaction`) wins over wire inference when
-  present and valid; unknown values fall through to inference. `cache_warm` and
-  `compaction` map to "reuse incumbent, never judge", which is the cache-warm
-  correctness requirement (a warm-up must hit the same upstream as the real
-  request).
-- **Forced outcome.** An `outcome_override` read before step 5 of `decide`;
-  if it names a configured outcome, skip the judge, record reason `forced`.
-  Unknown names are ignored, not errors.
-- **Estimated tokens.** Passed into `choose` (it already takes the incumbent)
-  to scale the hysteresis margin without oxllm counting tokens itself, and
-  later to filter outcomes whose chains cannot hold the context.
-- **Header names** follow the existing `x-` convention (`MODEL_HEADER`,
-  `x-session-id`); the exact set is to be agreed with the plugin side before
-  anyone implements it, and every name is configurable like
-  `session_affinity_header`, not hard-coded. This avoids guessing a parallel
-  scheme here.
+  `classify_kind(headers, payload)`: a valid header value (`new_turn`,
+  `continuation`, `cache_warm`, `compaction`) wins over wire inference;
+  unknown values fall through. `cache_warm` → reuse the incumbent, never judge
+  (a warm-up must hit the same upstream as the real request). `compaction` →
+  do not judge the summary request itself, and let the *next* new turn
+  classify with hysteresis off, since the cache is dead anyway.
+- **Forced outcome.** Read before step 5 of `decide`; a configured outcome name
+  skips the judge, reason `forced`; unknown names are ignored. This lets any
+  client pick an expensive tier, which it can already do by naming the outcome
+  virtual model, so it adds no new privilege; it still sits behind the
+  existing API-key auth.
+- **Estimated tokens.** Overrides the bytes/4 estimate feeding the hysteresis
+  margin and, later, context-window fit.
+- **Header names** follow the existing `x-` convention and are configurable
+  like `session_affinity_header`; the exact set is agreed with the plugin side
+  before anyone implements it.
 
 ## Deliberately deferred
 
-- Hysteresis (hook and reserved config only).
+- Size-scaled hysteresis and compaction detection (hook and reserved config
+  only).
 - Header hints (above).
-- Prefix-hash session identity for keyless clients (branches and compaction
-  break it; keyless continuations take the fallback instead).
-- Judge-side batching of several questions per call (workload, PII, docs,
-  vision routes, budget ceiling). The question map is a single `tier` question
-  now, but the answer parse and the body builder take a map of named
-  questions, so extra questions slot in without a protocol change.
+- Batching several judge questions per call (workload, sensitivity, docs or
+  vision routes, budget ceilings). The body builder and parser take a map of
+  named questions, so extra questions slot in without a protocol change.
+- Using `confidence`; a built-in default question.
 - Spill from an exhausted outcome chain to the fallback chain.
-- Carrying incumbents across SIGHUP.
-- Forwarding traceparent to the judge; a judge answer cache keyed on the
-  stripped text.
-- Responses/completions endpoints (no `messages` array to classify).
-- Confidence-gated adoption beyond the simple thresholds, PII trust gating,
-  budget ceilings: these are pi-smart-router pipeline stages that belong in a
-  later iteration, one per issue.
+- Forwarding traceparent to the judge; caching judge answers by stripped text.
+- `/v1/responses` and `/v1/completions` (no `messages` array to classify).
+- Trust gating of sensitive content to trusted chains, budget ceilings:
+  later iterations, one issue each.
 
 ## Open questions
 
-1. **Judge via `proxy_request` re-entry vs a factored dispatcher.** Re-entry
-   is the smallest diff and reuses every guarantee, at the cost of building a
-   `Bytes` body and reading a `Response` back. A factored
-   `dispatch_json(route, payload)` is cleaner but touches a ~700-line function.
-   Recommended: re-entry now.
-2. **Empty `virtual_models.auto = []`.** Alternative: make the decision table
-   the only declaration and teach `resolve_route`/`/v1/models` about decision
-   names. Recommended: the empty entry (one lookup path, no change to
-   listing).
-3. **Timeout cancellation.** Does dropping the inner future leak a probe
-   permit or skew breaker counters? To be verified with a hanging stub; if so,
-   run the judge in a spawned task with its own timeout and let it finish.
-4. **Spill on exhausted outcome chain.** Should an exhausted `complex` chain
-   degrade to `fallback`? Safer for availability, but it silently serves a
-   harder request on a weaker model. Recommended: not in v1; if wanted, make
-   it explicit with the existing `virtual` group semantics inside the chain
-   (list the fallback chain last).
-5. **Keyless continuations.** Fallback-without-judge is cheap and honest but
-   misroutes a keyless agent loop's tool steps. Is a prefix-hash worth taking
-   on in v1 for clients that send no session identity?
-6. **Probability source.** Is `answers.<q>.probabilities` stable across the
-   System One implementations we care about (llama.cpp router mode vs others)?
-   The parse requires it; a score-only judge would need a different selection.
-7. **Default context tags.** Stripping `context`/`system-reminder`/`memory`
-   mirrors pi-smart-router. Confirm it is right for other clients (Claude Code
-   wraps injected reminders in `system-reminder`; others do not mark anything).
+1. **Probe-permit drop guard** (the pre-existing client-disconnect leak): fix
+   first as a separate PR, or alongside? The spawned-task judge does not depend
+   on it.
+2. **Spill on an exhausted outcome chain.** Degrade to `fallback`
+   (availability) or return the chain's error (honesty: a hard request would
+   silently run on a weaker model)? Recommended: no spill in v1; operators who
+   want it list the fallback chain last in the outcome chain with a
+   `virtual = "…"` reference.
+3. **Default `context_tags`.** `context`, `system-reminder` and `memory` match
+   the harnesses known to mark injected content; other clients mark nothing,
+   which is harmless. Keep as the default?
+4. **Hysteresis default 0.2.** A constant chosen to veto marginal switches;
+   should v1 ship it on, or off until measured on gateway traffic?
