@@ -685,27 +685,50 @@ mod tests {
         };
         let small = build(50_000);
         let large = build(100_000);
+        // Best of N, because a wall-clock test on a shared CI runner competes
+        // with the rest of the suite: a single sample can be preempted for
+        // milliseconds, which is what made the first version of this test fail
+        // on both CI platforms while passing locally. The minimum is the least
+        // noisy estimator of the work actually done.
+        let time = |text: &str| {
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let out = strip_context_tags(text, &tags);
+                let elapsed = start.elapsed();
+                std::hint::black_box(&out);
+                best = best.min(elapsed);
+            }
+            best
+        };
         // Warm up (allocator, branch predictor) before timing.
         std::hint::black_box(strip_context_tags(&small, &tags));
-        let start = std::time::Instant::now();
-        let out_small = strip_context_tags(&small, &tags);
-        let small_time = start.elapsed();
-        let start = std::time::Instant::now();
-        let out_large = strip_context_tags(&large, &tags);
-        let large_time = start.elapsed();
-        assert_eq!(out_small.len(), small.len(), "{label}: nothing to strip");
-        assert_eq!(out_large.len(), large.len(), "{label}: nothing to strip");
-        // Generous bound: even an unoptimised build finishes 600 KB well
+        std::hint::black_box(strip_context_tags(&large, &tags));
+        let small_time = time(&small);
+        let large_time = time(&large);
+        assert_eq!(
+            strip_context_tags(&small, &tags).len(),
+            small.len(),
+            "{label}: nothing to strip"
+        );
+        assert_eq!(
+            strip_context_tags(&large, &tags).len(),
+            large.len(),
+            "{label}: nothing to strip"
+        );
+        // Absolute bound: even an unoptimised build finishes 600 KB well
         // under a second when linear; the quadratic versions needed 1-2 s.
         assert!(
             large_time < std::time::Duration::from_millis(500),
             "{label}: stripping 600 KB took {large_time:?} (small: {small_time:?})"
         );
-        // Doubling the input must not quadruple the time. The floor keeps
-        // timer noise from failing the test on a fast machine.
-        if small_time > std::time::Duration::from_millis(5) {
+        // Scaling: doubling the input must not quadruple the time (< 3.5x
+        // leaves room for cache effects while still failing on quadratic,
+        // which is 4x at minimum). Only checked when the small size is big
+        // enough that timer resolution cannot dominate the ratio.
+        if small_time > std::time::Duration::from_micros(200) {
             assert!(
-                large_time < small_time * 3,
+                large_time < small_time * 7 / 2,
                 "{label}: look superlinear: {small_time:?} -> {large_time:?}"
             );
         }
