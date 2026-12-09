@@ -635,17 +635,16 @@ These were found by running the policy against a real mixed-format pool set,
 not by reading the code:
 
 - **An outcome must be reachable in the client's wire format.** oxllm does
-  not translate between OpenAI and Anthropic formats. A decision that selects
-  a pool whose providers are all `api = "anthropic"` for a `/v1/chat/completions`
-  client fails that request with `400 Virtual model 'X' has no provider
-  configured with api = "openai"`; the mirror case fails for `/v1/messages`
-  clients on an OpenAI-only pool. The router chose correctly; the pool cannot
-  serve that format. Validation cannot catch it because one decision model
-  serves both endpoints, so it is a request-time failure. Planned: a load-time
-  warning when a decision model's outcome pools disagree on API coverage.
-- **Such a rejection leaves no request record**, so the decision that led to
-  it is not visible in `/status` or `oxllm tail`. This is existing behaviour
-  for any pool (a 400 before routing), but it hides decisions here.
+  not translate between OpenAI and Anthropic formats, and one decision model
+  may serve both endpoints, so an outcome whose pool has no provider for the
+  requesting client's format cannot serve that request. Observed on a mixed
+  set (openai-format easy and standard pools, anthropic-format complex and
+  docs pools): both directions. Handled since: the request degrades to the
+  fallback with reason `outcome_unavailable` and a record, load time warns,
+  and `/status` lists the gap as `outcome_gaps` (see
+  [Failure modes](#failure-modes)). What remains is a design consequence, not
+  a bug: a router that mixes formats silently serves only the fallback tier to
+  one of the two client families, so prefer pools of one format per router.
 - **The fallback cannot be a decision model**, so chaining routers cannot
   express "tier first, then a docs check on the standard tier" when
   `standard` is also the fallback. The single-hop alternative is one flat
