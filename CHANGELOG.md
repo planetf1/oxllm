@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`decision` routing policy**: a virtual model whose policy is `decision`
+  classifies each new user turn with a decision model served through the
+  existing `/v1/systemone` path, then routes the request to the virtual model
+  configured for the winning outcome. Each outcome is an ordinary virtual
+  model, so failover and per-outcome policies compose. A judge failure,
+  timeout, busy slot or unusable answer degrades to a configured fallback
+  outcome instead of failing the request; sessions keep their outcome until a
+  challenger clears a probability margin (default 0.2); injected context
+  blocks are stripped from the judged text, matched pairs only. Any client
+  can then send `model = "auto"` and get a tier chosen per request. See
+  `docs/decision-routing.md`.
+
 ## [0.1.37] - 2026-12-03
 
 ### Fixed
