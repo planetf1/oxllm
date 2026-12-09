@@ -106,6 +106,64 @@ pub enum Outcome {
     ModelTimeout,
 }
 
+/// RAII guard over the probe permits claimed by a selection. Selection
+/// claims the lock-free `probe_in_flight` slot of a HalfOpen circuit and the
+/// request loop later resolves it through `feedback_entry` or
+/// `release_probes`. If the request future is dropped in between (client
+/// disconnect, or any outer timeout that cancels the attempt), neither runs
+/// and the slot stays `true` forever: in HalfOpen `admit` then returns `Skip`
+/// on every call, idle decay only rehabilitates `Open` circuits, and reload
+/// shares the flag through an `Arc` — so the provider is unselectable until
+/// the process restarts while `/v1/models` still lists it as healthy.
+/// Dropping the guard releases whatever permits it still holds.
+pub struct ProbeGuard<'a> {
+    provider: &'a ProviderState,
+    /// Model scope the model-level permit was claimed for. `None` while only
+    /// the provider-level permit is held (inside `select_entry`).
+    model: Option<&'a str>,
+    held: (bool, bool),
+}
+
+impl<'a> ProbeGuard<'a> {
+    pub fn new(provider: &'a ProviderState, model: Option<&'a str>, held: (bool, bool)) -> Self {
+        Self {
+            provider,
+            model,
+            held,
+        }
+    }
+
+    /// Hands the permits to an outcome path (`feedback_entry`,
+    /// `release_probes`, the streaming hand-off) and disarms the guard.
+    pub fn take(&mut self) -> (bool, bool) {
+        std::mem::take(&mut self.held)
+    }
+
+    /// Records the model scope and its probe claim once the model-level
+    /// `admit` has answered, arming the guard for the model permit too.
+    pub fn set_model(&mut self, model: &'a str, model_probe: bool) {
+        self.model = Some(model);
+        self.held.1 = model_probe;
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.held.0 {
+            self.provider.probe_in_flight.store(false, Ordering::SeqCst);
+        }
+        if self.held.1 {
+            if let Some(model) = self.model {
+                self.provider
+                    .model_health
+                    .get(model)
+                    .probe_in_flight
+                    .store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 impl AdaptivePriorityStrategy {
     /// Consecutive failures that open this provider's circuit: its own
     /// override, else the server-wide value.
@@ -303,24 +361,28 @@ impl AdaptivePriorityStrategy {
             if provider_admit == Admit::Skip {
                 continue;
             }
+            let provider_probe = provider_admit == Admit::Probe;
+            // Guard the provider permit across the model-scope `admit`
+            // await: a drop between the two claims would otherwise strand
+            // it (released on `take`, or by `Drop` on cancellation).
+            let mut guard = ProbeGuard::new(provider, None, (provider_probe, false));
             let health = provider.model_health.get(model);
             let model_view = CircuitView::of_model(model, &health);
             let model_admit = self.admit(&model_view, self.threshold(provider)).await;
             if model_admit == Admit::Skip {
-                // Do not strand a probe permit we took on the provider.
-                if provider_admit == Admit::Probe {
-                    provider.probe_in_flight.store(false, Ordering::SeqCst);
-                }
+                // The guard releases the provider probe permit on drop.
                 continue;
             }
+            guard.set_model(model, model_admit == Admit::Probe);
+            let held = guard.take();
             return Some((
                 idx,
                 SelectedProvider {
                     name: provider.name.clone(),
                     base_url: provider.base_url.clone(),
                     api_key: provider.api_key.clone(),
-                    is_probe: provider_admit == Admit::Probe,
-                    model_probe: model_admit == Admit::Probe,
+                    is_probe: held.0,
+                    model_probe: held.1,
                     upstream_timeout_secs: provider.upstream_timeout_secs,
                     auth_header: provider.tuning.auth_header.clone(),
                 },
