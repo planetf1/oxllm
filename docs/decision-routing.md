@@ -1,10 +1,13 @@
 # Decision routing (`policy = "decision"`)
 
-Status: implemented on `feat/decision-policy` (phase 2), stacked on
-`fix/probe-permit-drop-guard`. Revision 2 followed three independent
-reviews (code accuracy, routing semantics, failure modes); revision 3
-folded a fourth (cold Opus) and the owner's four decisions. Deferred
-items are listed at the end; remaining open points in
+Status: implemented (the `decision` routing policy). This document began as
+the design and was revised through several independent reviews; treat it as a
+design record: the `file:line` citations in the design sections point at the
+tree as it was when they were written and will drift, so search for the
+named function or constant instead. Behaviour added after the design
+(per-format outcome coverage, `outcome_gaps`, `decision_stats`, judge
+`temperature`, named multiple routers) is described in the sections it
+touches. Deferred items are listed at the end; remaining open points in
 [Open questions](#open-questions).
 
 ## Summary
@@ -156,10 +159,12 @@ In `Config::validate`, beside the existing virtual-model reference check:
    virtual models (aliases are not resolved here; the error says so).
 3. `judge` must not be a decision virtual model and must not equal `n`. Its
    pool must contain at least one enabled provider with `api = "openai"`
-   after flattening (`SYSTEMONE_SPEC.api` is OpenAI, `routes.rs:1615-1623`).
+   after flattening (the judge dispatches through `JUDGE_SPEC`, which is
+   OpenAI-format like `SYSTEMONE_SPEC`).
 4. Key sets as above; probabilities and `hysteresis_margin` in `[0,1]`;
-   `timeout_ms` in `1..=10000`; `max_chars >= 1`; `context_tags` entries
-   non-empty and free of `<`, `>` and whitespace.
+   `temperature`, when set, in `[0,2]`; `timeout_ms` in `1..=10000`;
+   `max_chars` in `1..=200000`; `context_tags` entries non-empty and free of
+   `<`, `>` and whitespace.
 5. `fallback`'s virtual model must not be a decision virtual model, so the
    degraded path never makes another judge call.
 6. **Recursion.** Decision edges (`n -> every outcome target`) join the graph
@@ -195,7 +200,10 @@ while policy(route) == Decision:          # validated to <= 3 hops
     route, record = decide(route)         # may call the judge
     hops += 1
     if hops == MAX_DECISION_DEPTH and policy(route) == Decision:
-        route = fallback_of(previous)     # defensive only; validation prevents it
+        # defensive only; validation prevents it. Route to the fallback of
+        # the decision model about to be entered, and leave the usual trail
+        # (counter, RecordDecision, a record with reason `depth_cap`).
+        route = fallback_of(route)
 ... existing candidate resolution, ordering, failover on `route` ...
 ```
 
@@ -286,7 +294,8 @@ fixtures, not the protocol.
 
 - The question object is cloned from the pre-built ordered map; the body is
   serialised with `serde_json::to_vec`. No path re-sorts it.
-- **Dispatch by re-entering `proxy_request`** with `SYSTEMONE_SPEC`: it takes
+- **Dispatch by re-entering `proxy_request`** with `JUDGE_SPEC` (the
+  systemone endpoint plus error-body redaction): it takes
   owned `Bytes` and returns an axum `Response` (`routes.rs:779-786`), the
   non-streaming success path returns a buffered body, and reading it back with
   `axum::body::to_bytes` is cheap. This reuses model rewrite, breakers,
@@ -451,9 +460,11 @@ the fallback chain, exhausted), but never *because of the judge*.
 - **Silent degradation guard.** A misconfigured judge would otherwise route
   everything to `fallback` while looking healthy. Per decision model, an
   `AtomicU32` counts consecutive degraded judge attempts (reset on success);
-  at 5 or more, `/status` adds a problem `decision auto degraded: N
-  consecutive judge failures (last: judge_timeout)` and health reads
-  `degraded`. Lock-free, no window bookkeeping.
+  at 5 or more, `/status` adds a problem on the route (scope `route`, kind
+  `degraded`, detail `decision judge failed N consecutive times; every
+  request is degraded to the fallback outcome`) and health reads
+  `degraded`. Only judge attempts move the counter (sticky and other
+  non-judge reasons leave it alone). Lock-free, no window bookkeeping.
 
 ## Multiple decision models
 
@@ -528,8 +539,9 @@ target (`routes.rs:68-105`). So decision virtual models are special-cased:
 
 - `policy` reports `"decision"`.
 - Availability is that of the **fallback chain** (the one chain the policy can
-  always reach): `ok` / `degraded` / `down` mirror it. `targets` counts the
-  outcome chains.
+  always reach): `ok` / `degraded` / `down` mirror it. `targets` and
+  `available` count that fallback chain's entries, so the fraction stays
+  meaningful.
 - `/v1/models` lists the decision model when its fallback chain is healthy.
 - The degradation guard above adds its own problem line.
 
@@ -545,9 +557,10 @@ Existing machinery only.
    `probability` (of `outcome`), `judge_ms`. `reason` is one of `judged |
    held | sticky | recovered | low_confidence | judge_failed |
    judge_failed_held | judge_timeout | judge_busy | bad_answer | no_input |
-   unsupported_endpoint | depth_cap` (+ `forced` with header hints). `route`
-   stays the outcome chain that served the request. `oxllm tail` shows
-   `auto→complex (judged 0.71)` beside the route.
+   unsupported_endpoint | depth_cap | outcome_unavailable` (+ `forced` with
+   header hints). `route` stays the outcome chain that served the request.
+   `oxllm tail` shows `auto->complex (judged)` beside the route; the
+   probability is in the record, not the tail line.
 2. **Judge rows.** The judge call's own record has endpoint `systemone`, route =
    the judge virtual model, `request_id` `<outer>.judge`. A terminally failed
    judge attempt writes the upstream's parsed `error.message` or raw body
@@ -559,12 +572,17 @@ Existing machinery only.
    code and a fixed reason string instead of the upstream body. A dedicated
    judge virtual model keeps judge traffic out of any user-facing systemone
    route's stats.
-3. **Counters** per decision model, keyed like `route_stats`: per-outcome
-   `AtomicU64`s fixed at state-build from the config (no allocation or locking
-   on the hot path), per-reason degradation counters, the consecutive-failure
-   counter, and a `judge_latency` `Histogram` (existing type: mean and
-   percentiles for free). `oxllm status --detail targets` renders
-   `auto: easy 41  standard 17  complex 6 | held 4 | degraded 3 (judge_timeout 2, bad_answer 1) | judge p50 148ms p95 410ms`.
+3. **Counters** per decision model: per-outcome `AtomicU64`s fixed at
+   state-build from the config (no allocation or locking on the hot path),
+   per-reason counters, the consecutive-failure counter, and a
+   `judge_latency` `Histogram` (the existing type). They are surfaced in
+   `/status` on the decision route as `decision_stats`
+   (`outcomes`, `reasons` with zero-count reasons omitted, `judge_count`,
+   `judge_mean_ms`, `judge_p50_ms`, `judge_p95_ms`), next to `outcome_gaps`,
+   so operators do not need an OTel backend to see them. Counts live in
+   the runtime and reset when the config reloads; the OTel counters below do
+   not. The `oxllm status` text view does not render `decision_stats` yet
+   (JSON only).
 4. **OTel.** One new `TelemetryEvent::RecordDecision { name, outcome, reason,
    judge_duration, request_id, trace_id, parent_span_id }`; the worker adds a
    counter `llm_proxy.decision.outcomes` (attributes `decision`, `outcome`,
@@ -572,9 +590,10 @@ Existing machinery only.
    `llm_proxy.decision.judge.duration`, following the existing `llm_proxy.*`
    names. The judge's HTTP round trip is already an ordinary
    `RecordTransaction` (operation `systemone`).
-5. **No prompt text** in logs, records or telemetry: the `debug` log line holds
-   the probability vector rounded to two decimals, and the `bad_answer` path
-   logs the parse failure kind, never the judge body.
+5. **No prompt text** in logs, records or telemetry: the `debug` log line
+   holds the probability vector (raw `f64`s, not rounded), and the
+   `bad_answer` path logs nothing of the judge body (it maps straight to the
+   reason).
 
 ## Recursion guard (summary)
 
@@ -582,9 +601,12 @@ Existing machinery only.
   decision hops capped at 3; judge and fallback may not be decision models;
   decision models may not be `virtual =` targets.
 - **Request time:** a loop, not recursion, with the same cap as a defensive
-  backstop (`depth_cap`, routes to the last model's fallback).
-- The judge call re-enters `proxy_request` with the systemone spec, which has
-  no decision hook, so it cannot recurse into another decision.
+  backstop (`depth_cap`, routes to the fallback of the decision model about
+  to be entered, and records it like any other reason).
+- The judge call re-enters `proxy_request` with `JUDGE_SPEC`. The decision
+  hook runs for every request, so what prevents recursion is validation:
+  the judge must not be a decision model, so the judge's own request never
+  enters a decision hop.
 
 ## Phase 2 plan and tests
 
@@ -656,7 +678,10 @@ not by reading the code:
   [Failure modes](#failure-modes)). What remains is a design consequence, not
   a bug: a router that mixes formats silently serves only the fallback tier to
   one of the two client families, so prefer pools of one format per router.
-- **The fallback cannot be a decision model**, so chaining routers cannot
+- **Chained routers work for outcomes, not for the fallback.** A non-fallback
+  outcome may point at another decision model (the inner router runs its own
+  judge and its own coverage check), up to three decision models deep. The
+  fallback cannot be a decision model, so chaining routers cannot
   express "tier first, then a docs check on the standard tier" when
   `standard` is also the fallback. The single-hop alternative is one flat
   question (for example easy/standard/complex/docs), which loses a

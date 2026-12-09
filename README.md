@@ -594,7 +594,8 @@ complex  = "Design decisions, cross-cutting changes, hard debugging, architectur
 
 Optional keys: `max_chars`, `context_tags` (default `context`,
 `system-reminder`, `memory`: injected blocks stripped before judging, matched
-pairs only), `tie_break`, `hysteresis_margin` (default 0.2).
+pairs only), `tie_break`, `hysteresis_margin` (default 0.2), `temperature`
+(0 to 2, sent to the judge; absent sends none).
 
 Any number of decision models can coexist, each with its own question,
 outcomes and judge; `[aliases]` and `server.default_model` can point clients
@@ -632,10 +633,13 @@ Behaviour, and what to know before relying on it:
   not the previous message or the session's current outcome, so thresholds
   tuned against a judge that receives them do not transfer: calibrate against
   your own traffic.
-- Observability: per-outcome and per-reason counters and a judge latency
-  histogram (`llm_proxy.decision.*`), a `decision` field on request records
-  (`oxllm tail` shows `auto->complex (judged 0.71)`), and a `/status` problem
-  after repeated judge failures.
+- Observability: `/status` shows, on the decision route, per-outcome and
+  per-reason request counts and judge latency (`decision_stats`: count, mean,
+  p50, p95), next to `outcome_gaps`; the counts reset when the config reloads.
+  The same data also goes out as OTel metrics (`llm_proxy.decision.*`, which
+  persist across reloads). Request records carry a `decision` field
+  (`oxllm tail` shows `auto->complex (judged)`), and a `/status` problem
+  appears after repeated judge failures.
 
 ### Model Aliases
 
