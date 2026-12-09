@@ -115,11 +115,26 @@ non-alphabetical input `standard, easy, complex`):
   `preserve_order`).
 - Into `HashMap`: unordered.
 
-So `question` is typed as `serde_json::Map<String, serde_json::Value>` in the
-config struct, built once at state-build time and spliced into each judge body
-by clone. Never `toml::Value`, `HashMap` or `BTreeMap`. Phase 2 starts with a
-test that parses a non-alphabetical criteria table from TOML and asserts the
-serialised judge body keeps it.
+So `question` is a typed struct with `deny_unknown_fields`:
+
+```rust
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionQuestion {
+    instructions: String,
+    criteria: serde_json::Map<String, serde_json::Value>,
+}
+```
+
+Verified against the locked versions: this keeps `criteria` in document order
+(the `preserve_order` map carries it) *and* rejects a typo like `instruction =`
+with `unknown field`, which a raw `serde_json::Map` would silently forward to
+the judge. Validation additionally requires every `criteria` value to be a
+non-empty string without `<` or `>` (they would corrupt the tag-stripping and
+the wire). The struct is built once at state-build time and serialised into
+each judge body from there. Never `toml::Value`, `HashMap` or `BTreeMap`.
+Phase 2 starts with a test that parses a non-alphabetical criteria table from
+TOML and asserts the serialised judge body keeps it.
 
 ### Validation (fail loud at load)
 
@@ -158,7 +173,7 @@ empty vec (`config.rs:460-478`).
 
 The hook sits in `proxy_request` (`routes.rs`) immediately after `route_name`
 is resolved (`routes.rs:838-859`) and before `resolve_candidates_for`
-(`routes.rs:871-887`); that is the only slot where an empty `auto` works.
+(`routes.rs:861`); that is the only slot where an empty `auto` works.
 Everything downstream (affinity, breakers, failover, accounting) then sees an
 ordinary virtual model, and the final record names the outcome chain that
 served the request.
@@ -177,8 +192,11 @@ while policy(route) == Decision:          # validated to <= 3 hops
 ### `decide(route)`
 
 1. **Endpoint gate.** Only `chat/completions` and `messages` (the endpoints
-   with a `messages` array). Others go to `fallback` with reason
-   `unsupported_endpoint`, no judge call.
+   with a `messages` array). `/v1/messages/count_tokens` (Anthropic clients
+   call it with the same `model`) is sticky-only: incumbent if one exists,
+   else `fallback`, never judged — the client must count against the model
+   that would serve its session, not the fallback. Others go to `fallback`
+   with reason `unsupported_endpoint`, no judge call.
 2. **Strip context first.** Every text span used below has `context_tags`
    blocks removed (see [Classifier input](#classifier-input)).
 3. **Request kind from wire shape** (`classify_kind`):
@@ -232,11 +250,12 @@ Explicit overrides need no code: a client that names an outcome virtual model
 - Text of the last genuine user message (images are not sent).
 - `context_tags` blocks (`<context …>…</context>`, `<system-reminder>`,
   `<memory>`) are removed by a small non-regex scanner: case-sensitive tag
-  names, attributes allowed, nesting handled, an unterminated block strips to
-  the end. Harnesses and memory plugins inject large context blocks into the
-  user turn; a small judge rates the injected block instead of the question if
-  it is left in. If stripping removes everything, the message is not a genuine
-  user message (step 3).
+  names, attributes allowed, nesting handled. **Matched pairs only:** an
+  unterminated opener (a lone `<context>`, or `#include <memory>` in a
+  question about C++) is left as text — harness-injected blocks are always
+  closed, so nothing real is lost, while stripping to the end would truncate
+  genuine questions. If a message's text consists only of matched
+  context-tag blocks, it is not a genuine user message (step 3).
 - Capped at `max_chars`, keeping head and tail with an elision marker in the
   middle (instructions often sit after a long paste). This bounds the judge
   body regardless of `max_body_bytes`.
@@ -276,18 +295,38 @@ fixtures, not the protocol.
   timeout the request proceeds on the degraded path while the task finishes
   normally and runs its breaker feedback. The task is bounded by the judge
   providers' own upstream timeouts. A client disconnect drops only the outer
-  handler, not the spawned judge.
-- **Pre-existing bug, out of scope here:** the same permit leak happens today
-  whenever a client disconnects mid-attempt and axum drops the handler future.
-  A drop guard on `held` fixes both; it should be its own issue and PR, ahead
-  of or alongside this work.
+  handler, not the spawned judge. A panicked judge task surfaces as
+  `Err(JoinError)` and degrades like any judge failure (`judge_failed`).
+  The spawned future goes through a small helper returning
+  `Pin<Box<dyn Future<Output = Response> + Send + 'static>>` so the recursive
+  future needs no auto-trait proof (the spec consts are `'static`).
+- **Pre-existing bug, fixed first:** the same permit leak happened whenever a
+  client disconnected mid-attempt and axum dropped the handler future. A
+  `ProbeGuard` drop guard fixes it on its own branch
+  (`fix/probe-permit-drop-guard`), ahead of this work; the spawned judge no
+  longer depends on it either way.
+- **Hung and slow judges.** `first_byte_timeout_secs` never applies to the
+  judge (it is streaming-gated and `SYSTEMONE_SPEC.streaming` is false), so
+  the real bound on a hung judge is the judge provider's reqwest
+  `upstream_timeout_secs` (default 5 s; minutes when the provider entry is
+  shared with slow chat models). Until it fires, every new turn waits its
+  full `timeout_ms` and spawns another judge task. Two mitigations: a
+  load-time **warning** when a judge pool provider's effective upstream
+  timeout is more than 4x `timeout_ms` (with the fix: use a dedicated
+  provider entry, same `base_url`, short `upstream_timeout_secs`), and a
+  per-decision `Semaphore::try_acquire` capping in-flight judge tasks
+  (degrade with reason `judge_busy`) so a hang cannot pile tasks up at the
+  new-turn rate. A judge that is slow but answering (past `timeout_ms`, under
+  its upstream timeout) returns `Success` to the breaker forever, so its
+  circuit never opens and every judged turn degrades: the consecutive-failure
+  degradation counter is the signal that catches it, and it is deliberate
+  that the breaker does not.
 - **Dead judge cost.** When every judge provider's circuit is open,
   `proxy_request` returns at once, so a dead judge does not cost each new turn
-  the full `timeout_ms`; only a hung, not-yet-tripped judge does, and the
-  existing first-byte timeout opens its circuit immediately.
+  the full `timeout_ms`; only a hung, not-yet-tripped judge does (see above).
 - **Judge 4xx and the breaker.** For OpenAI-format, non-stateful endpoints a
   4xx is a `ModelError` and counts against the provider's circuit
-  (`routes.rs:1354-1360` passes 4xx through only for Anthropic or stateful
+  (`routes.rs:1358-1360` passes 4xx through only for Anthropic or stateful
   specs). Accepted: the judge body is bounded and generated by oxllm, so a 4xx
   means misconfiguration (wrong model name, endpoint that does not speak
   System One), and opening the judge circuit is the right reaction. The
@@ -332,9 +371,12 @@ choose(probs, cfg, incumbent: Option<&Incumbent>) -> Choice { outcome, raw_outco
   fingerprint. The session key is the existing `session_key()` helper
   (`routes.rs:584-608`): the configurable `session_affinity_header` (default
   `x-session-id`), then the body's `prompt_cache_key`, then Anthropic
-  `metadata.user_id`. The fingerprint is a 64-bit hash of the first system
-  message text and the first user message text (raw, unstripped), so it is
-  stable across a linear conversation and changes on compaction.
+  `metadata.user_id`. The fingerprint is a 64-bit hash of the conversation's
+  opening text and the first user message text (both raw, unstripped): the
+  opening text is the first `system` or `developer` message in an OpenAI
+  `messages` array, or the top-level Anthropic `system` field (a string or a
+  content-block array, whose text parts are concatenated). It is stable
+  across a linear conversation and changes on compaction.
 - **Keyless clients get stickiness too.** Without a session key the
   fingerprint alone is the key. Scripts and editors (the target audience) often
   send no key; without this, a keyless agent loop's tool steps would split
@@ -392,9 +434,9 @@ the fallback chain, exhausted), but never *because of the judge*.
 
 An empty `auto = []` would otherwise read as broken: `RouteSummary` computes
 `0 of 0 available` → state `down` (`routes.rs:405-413`), the problems list
-reports the route down (`routes.rs:431-437`), overall health becomes `down`
+reports the route down (`routes.rs:441-450`), overall health becomes `down`
 (`routes.rs:497-501`), and `/v1/models` hides it because it needs a healthy
-target (`routes.rs:72-105`). So decision virtual models are special-cased:
+target (`routes.rs:68-105`). So decision virtual models are special-cased:
 
 - `policy` reports `"decision"`.
 - Availability is that of the **fallback chain** (the one chain the policy can
@@ -414,16 +456,21 @@ Existing machinery only.
    unaffected. Fields: `name`, `outcome`, `raw_outcome`, `reason`,
    `probability` (of `outcome`), `judge_ms`. `reason` is one of `judged |
    held | sticky | recovered | low_confidence | judge_failed |
-   judge_failed_held | judge_timeout | bad_answer | no_input |
+   judge_failed_held | judge_timeout | judge_busy | bad_answer | no_input |
    unsupported_endpoint | depth_cap` (+ `forced` with header hints). `route`
    stays the outcome chain that served the request. `oxllm tail` shows
    `auto→complex (judged 0.71)` beside the route.
 2. **Judge rows.** The judge call's own record has endpoint `systemone`, route =
-   the judge virtual model, `request_id` `<outer>.judge`. Its `error` field
-   would normally hold the upstream error body (`routes.rs:1377`), which can
-   echo the prompt; for judge calls it is replaced by the status code and a
-   fixed reason string. A dedicated judge virtual model keeps judge traffic
-   out of any user-facing systemone route's stats.
+   the judge virtual model, `request_id` `<outer>.judge`. A terminally failed
+   judge attempt writes the upstream's parsed `error.message` or raw body
+   into the terminal record's `error` field (`routes.rs:1538-1545`,
+   `last_upstream_error`), which can echo the prompt. The judge therefore
+   dispatches through a dedicated `JUDGE_SPEC` (same path and format as
+   `SYSTEMONE_SPEC`) carrying a new `redact_upstream_errors: bool` flag on
+   `EndpointSpec`: when set, the terminal record's `error` holds the status
+   code and a fixed reason string instead of the upstream body. A dedicated
+   judge virtual model keeps judge traffic out of any user-facing systemone
+   route's stats.
 3. **Counters** per decision model, keyed like `route_stats`: per-outcome
    `AtomicU64`s fixed at state-build from the config (no allocation or locking
    on the hot path), per-reason degradation counters, the consecutive-failure
@@ -465,7 +512,8 @@ network):
 3. `classify_kind`: OpenAI and Anthropic shapes, parallel tool results, text
    block beside `tool_result`, user message injected after tool messages,
    assistant prefill, system-only, image-only, string vs array content.
-4. Context stripping: wrapped, attributed, nested, unterminated, all-context.
+4. Context stripping: wrapped, attributed, nested, all-context, plus an
+   unterminated opener left as text (`#include <memory>`, a lone `<context>`).
 5. `choose`: argmax, ties among a subset, bar below/above, bar on fallback is
    a no-op, hysteresis hold and switch, degraded incumbent ignored.
 6. `DecisionMemory`: TTL, capacity eviction, key separation by decision name,
@@ -521,16 +569,16 @@ in v1; the hook points add code, not structure:
 
 ## Open questions
 
-1. **Probe-permit drop guard** (the pre-existing client-disconnect leak): fix
-   first as a separate PR, or alongside? The spawned-task judge does not depend
-   on it.
-2. **Spill on an exhausted outcome chain.** Degrade to `fallback`
-   (availability) or return the chain's error (honesty: a hard request would
-   silently run on a weaker model)? Recommended: no spill in v1; operators who
-   want it list the fallback chain last in the outcome chain with a
-   `virtual = "…"` reference.
-3. **Default `context_tags`.** `context`, `system-reminder` and `memory` match
-   the harnesses known to mark injected content; other clients mark nothing,
-   which is harmless. Keep as the default?
-4. **Hysteresis default 0.2.** A constant chosen to veto marginal switches;
-   should v1 ship it on, or off until measured on gateway traffic?
+1. **Probe-permit drop guard** (the pre-existing client-disconnect leak):
+   resolved — fixed first on `fix/probe-permit-drop-guard`, with its own
+   regression test and draft PR.
+2. **Spill on an exhausted outcome chain.** Resolved: no spill in v1; the
+   chain fails as the existing chain-exhaustion path does, and operators who
+   want a soft floor list the fallback chain last in the outcome chain with a
+   `virtual = "…"` reference — explicit and visible in config.
+3. **Default `context_tags`.** Resolved: keep `context`, `system-reminder`
+   and `memory`, conditional on matched-pair stripping (an unterminated
+   opener stays as text, so `#include <memory>` in a genuine question is
+   safe).
+4. **Hysteresis default 0.2.** Resolved: ship on at 0.2, with `raw_outcome`
+   and a `held` counter so the held rate is measurable from day one.
