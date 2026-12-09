@@ -621,6 +621,34 @@ in v1; the hook points add code, not structure:
   like `session_affinity_header`; the exact set is agreed with the plugin side
   before anyone implements it.
 
+## Known limitations (measured on a two-tier local setup)
+
+These were found by running the policy against a real mixed-format pool set,
+not by reading the code:
+
+- **An outcome must be reachable in the client's wire format.** oxllm does
+  not translate between OpenAI and Anthropic formats. A decision that selects
+  a pool whose providers are all `api = "anthropic"` for a `/v1/chat/completions`
+  client fails that request with `400 Virtual model 'X' has no provider
+  configured with api = "openai"`; the mirror case fails for `/v1/messages`
+  clients on an OpenAI-only pool. The router chose correctly; the pool cannot
+  serve that format. Validation cannot catch it because one decision model
+  serves both endpoints, so it is a request-time failure. Planned: a load-time
+  warning when a decision model's outcome pools disagree on API coverage.
+- **Such a rejection leaves no request record**, so the decision that led to
+  it is not visible in `/status` or `oxllm tail`. This is existing behaviour
+  for any pool (a 400 before routing), but it hides decisions here.
+- **The fallback cannot be a decision model**, so chaining routers cannot
+  express "tier first, then a docs check on the standard tier" when
+  `standard` is also the fallback. The single-hop alternative is one flat
+  question (for example easy/standard/complex/docs), which loses a
+  "docs only above a minimum tier" rule: on a sample of eight prompts the flat
+  question matched a tier-plus-docs pipeline on six and sent a trivial README
+  edit to the docs pool where the pipeline kept it on the cheap tier.
+- **The judge payload is `prompt` only.** A harness-side router can also pass
+  the previous user message and the incumbent tier; here the judge answers
+  cold, so numbers calibrated with those fields do not apply.
+
 ## Deliberately deferred
 
 - Size-scaled hysteresis and compaction detection (hook and reserved config
