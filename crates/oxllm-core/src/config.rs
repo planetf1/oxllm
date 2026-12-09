@@ -265,6 +265,14 @@ pub struct DecisionConfig {
     /// `[decision.<n>.hysteresis]` table is rejected as unsupported.
     #[serde(default = "default_decision_hysteresis_margin")]
     pub hysteresis_margin: f64,
+    /// Sampling temperature sent with the judge request (top-level
+    /// `temperature`, as llama.cpp and vLLM accept on /v1/systemone).
+    /// The judge's probability peakedness decides whether high
+    /// `min_probability` bars are reachable; this tunes it without a
+    /// provider-level setting that would also affect chat traffic.
+    /// Absent means no field is sent.
+    #[serde(default)]
+    pub temperature: Option<f64>,
     /// Per-outcome bars: a winning outcome below its bar degrades to the
     /// fallback. Keys must be outcome names.
     #[serde(default)]
@@ -649,6 +657,14 @@ impl Config {
                     "Decision '{}' hysteresis_margin must be within [0,1]",
                     name
                 )));
+            }
+            if let Some(temperature) = cfg.temperature {
+                if !(0.0..=2.0).contains(&temperature) {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Decision '{}' temperature must be within [0,2]",
+                        name
+                    )));
+                }
             }
             if !(1..=10_000).contains(&cfg.timeout_ms) {
                 return Err(OxllmError::ConfigLoad(format!(
@@ -1539,6 +1555,7 @@ otel_endpoint = "http://127.0.0.1:4318"
                 context_tags: default_decision_context_tags(),
                 tie_break: Vec::new(),
                 hysteresis_margin: 0.2,
+                temperature: None,
                 min_probability: HashMap::new(),
             },
         );
@@ -1733,6 +1750,7 @@ margin = 0.3
                 context_tags: default_decision_context_tags(),
                 tie_break: Vec::new(),
                 hysteresis_margin: 0.2,
+                temperature: None,
                 min_probability: HashMap::new(),
             },
         );
@@ -1778,6 +1796,7 @@ margin = 0.3
                     context_tags: default_decision_context_tags(),
                     tie_break: Vec::new(),
                     hysteresis_margin: 0.2,
+                    temperature: None,
                     min_probability: HashMap::new(),
                 },
             );
@@ -1837,6 +1856,7 @@ margin = 0.3
                 context_tags: default_decision_context_tags(),
                 tie_break: Vec::new(),
                 hysteresis_margin: 0.2,
+                temperature: None,
                 min_probability: HashMap::new(),
             },
         );
@@ -1927,6 +1947,7 @@ margin = 0.3
                 context_tags: default_decision_context_tags(),
                 tie_break: Vec::new(),
                 hysteresis_margin: 0.2,
+                temperature: None,
                 min_probability: HashMap::new(),
             },
         );
@@ -2114,6 +2135,7 @@ margin = 0.3
                 context_tags: default_decision_context_tags(),
                 tie_break: Vec::new(),
                 hysteresis_margin: 0.2,
+                temperature: None,
                 min_probability: HashMap::new(),
             },
         );
@@ -2137,6 +2159,72 @@ margin = 0.3
             !joined.contains("judge"),
             "the judge pool check is separate: {joined}"
         );
+    }
+
+    #[test]
+    fn test_decision_temperature_range() {
+        // 0 and 2 are accepted (inclusive); outside rejects.
+        let mut config = decision_config();
+        config.decision.get_mut("auto").unwrap().temperature = Some(0.0);
+        config.validate().unwrap();
+        config.decision.get_mut("auto").unwrap().temperature = Some(2.0);
+        config.validate().unwrap();
+        config.decision.get_mut("auto").unwrap().temperature = Some(-0.1);
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("temperature"), "got: {}", err);
+        config.decision.get_mut("auto").unwrap().temperature = Some(2.1);
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("temperature"), "got: {}", err);
+        // Absent is the default and validates.
+        config.decision.get_mut("auto").unwrap().temperature = None;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_decision_temperature_parses_from_toml() {
+        let toml_str = r#"
+[server]
+host = "127.0.0.1"
+port = 8080
+otel_endpoint = "http://127.0.0.1:4318"
+
+[[providers]]
+name = "p"
+enabled = true
+base_url = "http://127.0.0.1:9/v1/"
+api_key = "k"
+models = ["m"]
+
+[virtual_models]
+vm = [{ provider = "p", model = "m" }]
+judge = [{ provider = "p", model = "m" }]
+auto = []
+
+[policies]
+auto = "decision"
+
+[decision.auto]
+judge = "judge"
+fallback = "standard"
+temperature = 1.25
+
+[decision.auto.outcomes]
+standard = "vm"
+
+[decision.auto.question]
+instructions = "Classify."
+
+[decision.auto.question.criteria]
+standard = "Ordinary work"
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.decision["auto"].temperature, Some(1.25));
+        // Omitted: no field, no change in behaviour.
+        let config: Config =
+            toml::from_str(toml_str.replace("\ntemperature = 1.25\n", "\n").as_str()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.decision["auto"].temperature, None);
     }
 
     #[test]
@@ -2169,6 +2257,7 @@ margin = 0.3
                 context_tags: default_decision_context_tags(),
                 tie_break: Vec::new(),
                 hysteresis_margin: 0.2,
+                temperature: None,
                 min_probability: HashMap::new(),
             },
         );

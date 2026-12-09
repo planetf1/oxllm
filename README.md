@@ -553,6 +553,13 @@ coexist (`auto`, `docs`, ...), each with its own question and outcome chains.
 Full design and failure modes:
 [docs/decision-routing.md](docs/decision-routing.md).
 
+The `judge` key names a virtual model, not a URL: it needs its own
+`[[providers]]` entry and a `[virtual_models]` entry, so a complete setup is
+three blocks before the `[decision.<name>]` table. That is what buys the
+judge real failover and circuit breaking — a dead judge instance fails over
+to the next pool entry like any other route, rather than taking the whole
+policy down.
+
 ```toml
 [policies]
 auto = "decision"

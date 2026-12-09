@@ -9344,6 +9344,7 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
                 .collect(),
             tie_break: Vec::new(),
             hysteresis_margin: 0.2,
+            temperature: None,
             min_probability: std::collections::HashMap::new(),
         }
     }
@@ -10289,6 +10290,7 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             context_tags: Vec::new(),
             tie_break: Vec::new(),
             hysteresis_margin: 0.0,
+            temperature: None,
             min_probability: std::collections::HashMap::new(),
         };
         let mut docs_criteria = serde_json::Map::new();
@@ -10310,6 +10312,7 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             context_tags: Vec::new(),
             tie_break: Vec::new(),
             hysteresis_margin: 0.0,
+            temperature: None,
             min_probability: std::collections::HashMap::new(),
         };
         let mut vms = std::collections::HashMap::new();
@@ -10627,6 +10630,7 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             context_tags: Vec::new(),
             tie_break: Vec::new(),
             hysteresis_margin: 0.0,
+            temperature: None,
             min_probability: std::collections::HashMap::new(),
         };
         let mut docs_criteria = serde_json::Map::new();
@@ -10649,6 +10653,7 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             context_tags: Vec::new(),
             tie_break: Vec::new(),
             hysteresis_margin: 0.0,
+            temperature: None,
             min_probability: std::collections::HashMap::new(),
         };
         let mut vms = std::collections::HashMap::new();

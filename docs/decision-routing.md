@@ -62,6 +62,7 @@ max_chars  = 8000        # classifier input cap (head + tail kept)
 context_tags = ["context", "system-reminder", "memory"]  # stripped before judging
 tie_break  = ["standard", "complex", "easy"]  # optional; default: fallback first, then criteria order
 hysteresis_margin = 0.2  # challenger must beat incumbent by this (0 = off)
+temperature  = 1.25      # optional judge sampling temperature (0..=2); absent sends no field
 
 [decision.auto.outcomes]  # outcome name -> virtual model
 easy     = "easy"
@@ -100,6 +101,12 @@ Notes on shape:
   outcome names. The question type is fixed to `choice` (one winner); `type`
   is not configurable. `question` and `outcomes` are both required in v1; a
   built-in default question is deferred.
+- **`temperature` (optional).** Sent as a top-level field on the judge
+  request (llama.cpp and vLLM accept it on `/v1/systemone`). The judge's
+  probability peakedness decides whether high `min_probability` bars are
+  reachable at all; this tunes it per decision model without a provider-level
+  sampling setting that would also affect chat traffic through that provider.
+  Range 0..=2 inclusive; absent means no field is sent.
 - **`fallback` is the uncertainty bucket by definition.** Every "can't decide"
   path lands there (judge failure, low confidence, tie). Pick the outcome that
   is safe to be wrong with, usually the middle tier.

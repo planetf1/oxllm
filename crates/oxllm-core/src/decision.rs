@@ -463,6 +463,9 @@ pub fn judge_body(runtime: &DecisionRuntime, prompt: &str) -> Value {
     body.insert("model".to_string(), Value::String(runtime.judge.clone()));
     body.insert("state".to_string(), serde_json::json!({ "prompt": prompt }));
     body.insert("questions".to_string(), Value::Object(questions));
+    if let Some(temperature) = runtime.temperature {
+        body.insert("temperature".to_string(), serde_json::json!(temperature));
+    }
     Value::Object(body)
 }
 
@@ -541,6 +544,7 @@ mod tests {
             context_tags: default_tags(),
             tie_break: Vec::new(),
             hysteresis_margin: 0.2,
+            temperature: None,
             min_probability: HashMap::new(),
         };
         DecisionRuntime::from_config("auto", &cfg)
@@ -1030,6 +1034,8 @@ mod tests {
     fn test_judge_body_preserves_criteria_order() {
         let rt = runtime();
         let body = judge_body(&rt, "prompt text");
+        // Absent temperature: no field is sent.
+        assert!(body.get("temperature").is_none());
         let serialized = serde_json::to_string(&body).unwrap();
         let criteria_start = serialized.find("\"criteria\"").unwrap();
         let rest = &serialized[criteria_start..];
@@ -1040,5 +1046,10 @@ mod tests {
             standard < complex && complex < easy,
             "criteria order must be standard, complex, easy; got: {serialized}"
         );
+        // A set temperature rides along as a top-level field.
+        let mut rt = runtime();
+        rt.temperature = Some(1.5);
+        let body = judge_body(&rt, "prompt text");
+        assert_eq!(body["temperature"], serde_json::json!(1.5));
     }
 }

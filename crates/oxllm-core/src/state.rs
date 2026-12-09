@@ -927,6 +927,8 @@ pub struct DecisionRuntime {
     pub context_tags: Vec<String>,
     pub tie_break: Vec<String>,
     pub hysteresis_margin: f64,
+    /// Sampling temperature for the judge request; `None` sends no field.
+    pub temperature: Option<f64>,
     pub min_probability: HashMap<String, f64>,
     /// Caps in-flight judge tasks so a hung judge cannot pile them up at
     /// the new-turn rate.
@@ -983,6 +985,7 @@ impl DecisionRuntime {
             context_tags: cfg.context_tags.clone(),
             tie_break: cfg.tie_break.clone(),
             hysteresis_margin: cfg.hysteresis_margin,
+            temperature: cfg.temperature,
             min_probability: cfg.min_probability.clone(),
             judge_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 DECISION_MAX_INFLIGHT_JUDGES,
@@ -1522,6 +1525,7 @@ mod affinity_tests {
             context_tags: Vec::new(),
             tie_break: Vec::new(),
             hysteresis_margin: 0.0,
+            temperature: None,
             min_probability: HashMap::new(),
         };
         let runtime = DecisionRuntime::from_config("auto", &cfg);
