@@ -1165,26 +1165,60 @@ pub struct RouteCandidate<'a> {
 }
 
 impl AppState {
-    /// Virtual model names known from configuration, sorted for stable output.
     /// Outcome chains of one decision model that cannot serve each endpoint
-    /// format, for /status. Computed from live provider state (enabled,
-    /// api), so it reflects manual disables and config changes after
-    /// reload, not just what load-time validation saw.
+    /// format, for /status. Computed from provider state at status time
+    /// (provider `api`), so it follows config reloads. `resolve_candidates_for`
+    /// filters by api only: it does not consult circuit state or
+    /// `manual_disabled`, so an outage or a manual disable is not reported as
+    /// a format gap (and a request is not diverted from an all-down chain).
+    ///
+    /// A nested decision outcome is followed into the inner router and the
+    /// real leaves are reported with the inner router named, e.g.
+    /// `complex -> inner docs (prose): no anthropic provider`, rather than
+    /// a false both-formats gap on the decision model itself. A visited set
+    /// guards the recursion.
     pub fn decision_outcome_gaps(&self, runtime: &DecisionRuntime) -> Vec<String> {
         let mut gaps = Vec::new();
-        for (outcome, vm) in &runtime.outcomes {
+        let mut visited = vec![runtime.name.clone()];
+        self.collect_outcome_gaps(runtime, None, &mut visited, &mut gaps);
+        gaps
+    }
+
+    fn collect_outcome_gaps(
+        &self,
+        runtime: &DecisionRuntime,
+        prefix: Option<&str>,
+        visited: &mut Vec<String>,
+        gaps: &mut Vec<String>,
+    ) {
+        let mut outcomes: Vec<(&String, &String)> = runtime.outcomes.iter().collect();
+        outcomes.sort_unstable();
+        for (outcome, vm) in outcomes {
+            let label = match prefix {
+                None => outcome.clone(),
+                Some(p) => format!("{p} ({outcome})"),
+            };
+            if let Some(inner) = self.decisions.get(vm) {
+                if !visited.contains(vm) {
+                    visited.push(vm.clone());
+                    let inner_prefix = format!("{label} -> inner {vm}");
+                    self.collect_outcome_gaps(inner, Some(&inner_prefix), visited, gaps);
+                    visited.pop();
+                }
+                continue;
+            }
             for api in [
                 crate::config::ApiFormat::Openai,
                 crate::config::ApiFormat::Anthropic,
             ] {
                 if self.resolve_candidates_for(vm, Some(api)).is_empty() {
-                    gaps.push(format!("{}: no {} provider", outcome, api.as_str()));
+                    gaps.push(format!("{}: no {} provider", label, api.as_str()));
                 }
             }
         }
-        gaps
     }
 
+    /// Virtual model names known from configuration, sorted for stable output.
     pub fn route_stats_keys(&self) -> Vec<String> {
         let mut names: Vec<String> = self.virtual_models.keys().cloned().collect();
         names.sort();

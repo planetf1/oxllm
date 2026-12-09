@@ -936,9 +936,14 @@ async fn decide(
         .or_else(|| runtime.outcomes.get(&runtime.fallback_outcome))
         .cloned()
         .unwrap_or_else(|| runtime.name.clone());
-    if app_state
-        .resolve_candidates_for(&target, Some(spec.api))
-        .is_empty()
+    // A nested decision model has no targets of its own: the inner hop
+    // (the routing loop runs `decide` again on it) checks coverage against
+    // its own outcomes and fallback, so skip the check here.
+    let target_is_decision = app_state.policies.get(&target) == Some(&RoutingPolicy::Decision);
+    if !target_is_decision
+        && app_state
+            .resolve_candidates_for(&target, Some(spec.api))
+            .is_empty()
     {
         let fallback_target = runtime
             .outcomes

@@ -181,10 +181,6 @@ pub fn classify_user_turn(payload: &Value, api: ApiFormat, context_tags: &[Strin
     UserTurn::New(text)
 }
 
-/// Removes matched pairs of `<tag …>…</tag>` for each configured tag name.
-/// Matched pairs only: an unterminated opener (`#include <memory>` in a
-/// question about C++, a lone `<context>` in prose) is left as text.
-/// Harness-injected blocks are always closed, so nothing real is lost.
 /// True when `after` (the text following a `<`) could open `tag`: the tag
 /// name is a prefix and the very next byte is a delimiter that may legally
 /// follow a tag name in an opener (`>`, space, tab, newline, carriage
@@ -198,6 +194,10 @@ fn opens_tag(after: &str, tag: &str) -> bool {
         .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r'))
 }
 
+/// Removes matched pairs of `<tag …>…</tag>` for each configured tag name.
+/// Matched pairs only: an unterminated opener (`#include <memory>` in a
+/// question about C++, a lone `<context>` in prose) is left as text.
+/// Harness-injected blocks are always closed, so nothing real is lost.
 pub fn strip_context_tags(text: &str, tags: &[String]) -> String {
     if tags.is_empty() || !text.contains('<') {
         return text.to_string();

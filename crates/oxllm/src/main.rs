@@ -10912,4 +10912,285 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             "docs gaps must show the anthropic hole"
         );
     }
+
+    /// Regression: an outcome that points at another decision model must
+    /// reach the inner model (its own judge, its own coverage check). The
+    /// per-format coverage check once resolved candidates on the target
+    /// virtual model, which has no targets for a decision model, so every
+    /// nested outcome looked uncovered and diverted to the fallback with
+    /// `outcome_unavailable`; the inner judge was never called.
+    #[tokio::test]
+    async fn test_nested_decision_outcome_reaches_inner_model() {
+        let chat = |content: &str| {
+            format!(
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"{}"}}}}],"usage":{{"prompt_tokens":1,"completion_tokens":1}}}}"#,
+                content
+            )
+        };
+        let judge_answer = |choice: &str| {
+            let p = |name: &str| if name == choice { 0.9 } else { 0.05 };
+            format!(
+                r#"{{"answers":{{"tier":{{"type":"choice","choice":"{}","probabilities":{{"complex":{},"easy":{},"standard":{},"prose":{},"code":{}}}}}}},"usage":{{"input_tokens":10,"output_tokens":0}}}}"#,
+                choice,
+                p("complex"),
+                p("easy"),
+                p("standard"),
+                p("prose"),
+                p("code")
+            )
+        };
+        let judge_auto_recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let judge_docs_recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        // auto judges "complex"; complex is the nested `docs` model, which
+        // judges "prose".
+        let judge_auto_addr = spawn_recording_upstream(
+            vec![http_response(&judge_answer("complex")); 2],
+            judge_auto_recorded.clone(),
+        )
+        .await;
+        let judge_docs_addr = spawn_recording_upstream(
+            vec![http_response(&judge_answer("prose")); 2],
+            judge_docs_recorded.clone(),
+        )
+        .await;
+        let standard_addr = spawn_recording_upstream(
+            vec![http_response(&chat("from-standard")); 2],
+            Default::default(),
+        )
+        .await;
+        let prose_addr = spawn_recording_upstream(
+            vec![http_response(&chat("from-prose")); 2],
+            Default::default(),
+        )
+        .await;
+        let code_addr = spawn_recording_upstream(
+            vec![http_response(&chat("from-code")); 2],
+            Default::default(),
+        )
+        .await;
+
+        let mk = |name: &str, addr: SocketAddr, model: &str| ProviderState {
+            name: name.to_string(),
+            base_url: Url::parse(&format!("http://{}/v1/", addr)).unwrap(),
+            api_key: "k".to_string(),
+            models: vec![model.to_string()],
+            upstream_timeout_secs: None,
+            cost_per_mtok: None,
+            api: Default::default(),
+            tuning: Default::default(),
+            circuit: Arc::new(RwLock::new(CircuitState::Closed)),
+            consecutive_failures: Arc::new(RwLock::new(0)),
+            rate_limited_until: Arc::new(RwLock::new(None)),
+            last_attempt_time: Arc::new(RwLock::new(None)),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+            manual_disabled: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            successes: AtomicU64::new(0),
+            tokens_input: AtomicU64::new(0),
+            tokens_output: AtomicU64::new(0),
+            model_stats: Arc::new(ModelStats::default()),
+            model_health: Default::default(),
+        };
+        let target = |provider: &str, model: &str| VirtualModelTarget {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            priority: None,
+            weight: None,
+            virtual_ref: None,
+        };
+        let cfg = |judge: &str, fallback: &str, outcomes: &[(&str, &str)]| {
+            let mut criteria = serde_json::Map::new();
+            for (k, _) in outcomes {
+                criteria.insert(k.to_string(), serde_json::json!("d"));
+            }
+            oxllm_core::config::DecisionConfig {
+                judge: judge.to_string(),
+                fallback: fallback.to_string(),
+                outcomes: outcomes
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                question: oxllm_core::config::DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: Vec::new(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.0,
+                temperature: None,
+                min_probability: std::collections::HashMap::new(),
+            }
+        };
+        let mut vms = std::collections::HashMap::new();
+        vms.insert("judge-auto".to_string(), vec![target("judge-auto-p", "jm")]);
+        vms.insert("judge-docs".to_string(), vec![target("judge-docs-p", "jm")]);
+        vms.insert("standard".to_string(), vec![target("standard-p", "sm")]);
+        vms.insert("prose".to_string(), vec![target("prose-p", "pm")]);
+        vms.insert("code".to_string(), vec![target("code-p", "km")]);
+        vms.insert("auto".to_string(), Vec::new());
+        vms.insert("docs".to_string(), Vec::new());
+        let mut policies = std::collections::HashMap::new();
+        policies.insert("auto".to_string(), RoutingPolicy::Decision);
+        policies.insert("docs".to_string(), RoutingPolicy::Decision);
+        let mut decisions = std::collections::HashMap::new();
+        // auto: complex -> the docs decision model (a nested decision).
+        decisions.insert(
+            "auto".to_string(),
+            Arc::new(DecisionRuntime::from_config(
+                "auto",
+                &cfg(
+                    "judge-auto",
+                    "standard",
+                    &[("standard", "standard"), ("complex", "docs")],
+                ),
+            )),
+        );
+        decisions.insert(
+            "docs".to_string(),
+            Arc::new(DecisionRuntime::from_config(
+                "docs",
+                &cfg(
+                    "judge-docs",
+                    "code",
+                    &[("prose", "prose"), ("code", "code")],
+                ),
+            )),
+        );
+        let app_state = Arc::new(AppState {
+            providers: vec![
+                mk("judge-auto-p", judge_auto_addr, "jm"),
+                mk("judge-docs-p", judge_docs_addr, "jm"),
+                mk("standard-p", standard_addr, "sm"),
+                mk("prose-p", prose_addr, "pm"),
+                mk("code-p", code_addr, "km"),
+            ],
+            virtual_models: vms,
+            aliases: Default::default(),
+            default_model: None,
+            circuit: CircuitConfig::default(),
+            route_stats: Arc::new(ModelStats::default()),
+            policies,
+            routing_calls: AtomicU64::new(0),
+            api_keys: Vec::new(),
+            session_affinity: Arc::new(SessionAffinity::new(
+                std::time::Duration::from_secs(900),
+                1024,
+            )),
+            session_affinity_header: oxllm_core::state::DEFAULT_SESSION_HEADER.to_string(),
+            response_affinity: Default::default(),
+            decisions,
+            decision_memory: Default::default(),
+            server: test_server_config(),
+            reload_health: Default::default(),
+            request_log: Default::default(),
+            http_client: reqwest::Client::builder().build().unwrap(),
+            upstream_timeout_secs: 2,
+        });
+
+        let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
+        let (ttx, _trx) = tokio::sync::mpsc::channel(1024);
+        let rs = ReloadableState {
+            app_state: wr,
+            telemetry: TelemetryClient::new(ttx),
+            start_time: Instant::now(),
+            reloader: Reloader {
+                sender: _ws,
+                config_path: PathBuf::from("."),
+            },
+        };
+        let router = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(routes::create_chat_completions),
+            )
+            .route("/status", axum::routing::get(routes::get_status))
+            .layer(middleware::from_fn(add_request_id))
+            .with_state(rs);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let res = client
+            .post(format!("http://{}/v1/chat/completions", proxy_addr))
+            .header("x-session-id", "nested")
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "write the README"}]
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let json: Value = res.json().await.unwrap();
+        assert_eq!(
+            json["choices"][0]["message"]["content"], "from-prose",
+            "a nested decision outcome must reach the inner model's chain"
+        );
+        assert_eq!(judge_auto_recorded.lock().await.len(), 1);
+        assert_eq!(
+            judge_docs_recorded.lock().await.len(),
+            1,
+            "the inner decision model's judge must be called"
+        );
+        let records = app_state.request_log.recent(20);
+        assert!(
+            !records.iter().any(|r| r
+                .decision
+                .as_ref()
+                .is_some_and(|d| d.reason == "outcome_unavailable")),
+            "a nested decision outcome is not a coverage gap"
+        );
+
+        // /status must not report the nested outcome as a dead tier.
+        let status: Value = client
+            .get(format!("http://{}/status", proxy_addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let auto_route = status["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["route"] == "auto")
+            .unwrap();
+        // The fixture's providers are all OpenAI. The nested `complex`
+        // outcome is a decision model with no targets of its own: it must
+        // NOT read as a false both-formats gap on `complex`, and the real
+        // leaves behind it must be reported with the inner router named.
+        let gaps: Vec<String> = auto_route
+            .get("outcome_gaps")
+            .and_then(|g| g.as_array())
+            .map(|g| g.iter().map(|x| x.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default();
+        assert!(
+            !gaps.iter().any(|g| g.starts_with("complex:")),
+            "a nested decision outcome must not read as a gap on itself: {gaps:?}"
+        );
+        assert!(
+            !gaps.iter().any(|g| g.contains("no openai provider")),
+            "every provider is OpenAI, so no openai gap exists: {gaps:?}"
+        );
+        for expected in [
+            "standard: no anthropic provider",
+            "complex -> inner docs (prose): no anthropic provider",
+            "complex -> inner docs (code): no anthropic provider",
+        ] {
+            assert!(
+                gaps.contains(&expected.to_string()),
+                "missing `{expected}` in {gaps:?}"
+            );
+        }
+    }
 }

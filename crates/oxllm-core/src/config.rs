@@ -762,6 +762,13 @@ impl Config {
     /// as a load-time warning. Not an error: a router may legitimately
     /// serve only one client format (the request path degrades to the
     /// fallback outcome with reason `outcome_unavailable`).
+    ///
+    /// An outcome that points at another decision model is followed into
+    /// the inner router's outcomes and the real leaves are reported, with
+    /// the inner router named (`complex -> inner docs (prose)`): skipping it
+    /// would hide exactly the nested gap an operator needs to see. A visited
+    /// set guards the recursion; validation already rejects cycles and caps
+    /// decision chains, so it is belt and braces.
     pub fn decision_coverage_warnings(&self) -> Vec<String> {
         let flattened = match self.flatten_virtual_models() {
             Ok(f) => f,
@@ -771,32 +778,71 @@ impl Config {
         let mut names: Vec<&String> = self.decision.keys().collect();
         names.sort_unstable();
         for name in names {
-            let cfg = &self.decision[name];
-            let mut outcomes: Vec<(&String, &String)> = cfg.outcomes.iter().collect();
-            outcomes.sort_unstable();
-            for (outcome, vm) in outcomes {
-                let leaves = flattened.get(vm).cloned().unwrap_or_default();
-                for api in [ApiFormat::Openai, ApiFormat::Anthropic] {
-                    let covered = leaves.iter().any(|leaf| {
-                        self.providers
-                            .iter()
-                            .any(|p| p.name == leaf.provider && p.enabled && p.api == api)
-                    });
-                    if !covered {
-                        warnings.push(format!(
-                            "decision '{}' outcome '{}' (virtual model '{}') has no \
-                             enabled provider with api = \"{}\"; requests on that format \
-                             degrade to the fallback outcome",
-                            name,
-                            outcome,
-                            vm,
-                            api.as_str()
-                        ));
-                    }
+            let mut visited = vec![name.clone()];
+            self.collect_coverage_warnings(
+                &flattened,
+                &self.decision[name],
+                None,
+                &mut visited,
+                &mut warnings,
+            );
+        }
+        warnings
+    }
+
+    /// `visited[0]` is the top-level decision model being reported; the rest
+    /// is the chain of nested routers followed to reach `cfg`.
+    fn collect_coverage_warnings(
+        &self,
+        flattened: &HashMap<String, Vec<VirtualModelTarget>>,
+        cfg: &DecisionConfig,
+        prefix: Option<&str>,
+        visited: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) {
+        let decision = visited[0].clone();
+        let mut outcomes: Vec<(&String, &String)> = cfg.outcomes.iter().collect();
+        outcomes.sort_unstable();
+        for (outcome, vm) in outcomes {
+            let label = match prefix {
+                None => outcome.clone(),
+                Some(p) => format!("{p} ({outcome})"),
+            };
+            if let Some(inner) = self.decision.get(vm) {
+                if !visited.contains(vm) {
+                    visited.push(vm.clone());
+                    let inner_prefix = format!("{label} -> inner {vm}");
+                    self.collect_coverage_warnings(
+                        flattened,
+                        inner,
+                        Some(&inner_prefix),
+                        visited,
+                        warnings,
+                    );
+                    visited.pop();
+                }
+                continue;
+            }
+            let leaves = flattened.get(vm).cloned().unwrap_or_default();
+            for api in [ApiFormat::Openai, ApiFormat::Anthropic] {
+                let covered = leaves.iter().any(|leaf| {
+                    self.providers
+                        .iter()
+                        .any(|p| p.name == leaf.provider && p.enabled && p.api == api)
+                });
+                if !covered {
+                    warnings.push(format!(
+                        "decision '{}' outcome '{}' (virtual model '{}') has no \
+                         enabled provider with api = \"{}\"; requests on that format \
+                         degrade to the fallback outcome",
+                        decision,
+                        label,
+                        vm,
+                        api.as_str()
+                    ));
                 }
             }
         }
-        warnings
     }
 
     /// Decision chains (`auto -> complex -> …` through outcome targets):
@@ -2225,6 +2271,75 @@ standard = "Ordinary work"
             toml::from_str(toml_str.replace("\ntemperature = 1.25\n", "\n").as_str()).unwrap();
         config.validate().unwrap();
         assert_eq!(config.decision["auto"].temperature, None);
+    }
+
+    #[test]
+    fn test_decision_coverage_warnings_recurse_into_nested_decision() {
+        // auto -> complex = the `docs` decision model; docs' outcomes are
+        // OpenAI-only. The warning must name the inner router and report
+        // its real leaves, not skip the nested outcome and not claim a
+        // both-formats gap on the decision model itself.
+        let mut config = decision_config();
+        let mk_cfg = |fallback: &str, outcomes: &[(&str, &str)]| {
+            let mut criteria = serde_json::Map::new();
+            for (k, _) in outcomes {
+                criteria.insert(k.to_string(), serde_json::Value::String("d".to_string()));
+            }
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: fallback.to_string(),
+                outcomes: outcomes
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                question: DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                temperature: None,
+                min_probability: HashMap::new(),
+            }
+        };
+        config.virtual_models.insert("docs".to_string(), Vec::new());
+        config
+            .policies
+            .insert("docs".to_string(), PolicyConfig::Decision);
+        config.decision.insert(
+            "docs".to_string(),
+            mk_cfg("code", &[("prose", "vm"), ("code", "vm")]),
+        );
+        let auto = config.decision.get_mut("auto").unwrap();
+        auto.outcomes
+            .insert("complex".to_string(), "docs".to_string());
+        config.validate().unwrap();
+
+        let warnings = config.decision_coverage_warnings().join("\n");
+        assert!(
+            warnings.contains("outcome 'complex -> inner docs (prose)'")
+                && warnings.contains("api = \"anthropic\""),
+            "the nested leaf must name the inner router: {warnings}"
+        );
+        assert!(
+            !warnings.contains("outcome 'complex' "),
+            "the decision model itself is not a leaf: {warnings}"
+        );
+
+        // The recursion is guarded: a cyclic chain (which validation
+        // rejects) must still terminate when the pure function is called
+        // on an unvalidated config.
+        let mut cyclic = config.clone();
+        cyclic
+            .decision
+            .get_mut("docs")
+            .unwrap()
+            .outcomes
+            .insert("prose".to_string(), "auto".to_string());
+        let _ = cyclic.decision_coverage_warnings();
     }
 
     #[test]
