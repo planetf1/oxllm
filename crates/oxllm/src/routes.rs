@@ -16,7 +16,7 @@ use tracing::{debug, error, warn};
 use oxllm_core::config::ApiFormat;
 use oxllm_core::router::{
     latency_band, order_by_cost, order_by_latency, rotate_within_band, weighted_lottery,
-    AdaptivePriorityStrategy, LatencyCandidate, Outcome,
+    AdaptivePriorityStrategy, LatencyCandidate, Outcome, ProbeGuard,
 };
 use oxllm_core::state::{
     unix_millis, AppState, CircuitState, EntryAvailability, ModelStats, ProviderState,
@@ -1004,7 +1004,14 @@ async fn proxy_request(
         let entry = remaining[picked];
         tried[entry] = true;
         let target_model = candidates[entry].model.clone();
-        let held = (selected.is_probe, selected.model_probe);
+        // Guards both probe permits until an outcome path takes them: a
+        // dropped handler future (client disconnect, outer timeout) would
+        // otherwise strand a HalfOpen circuit's probe slot until restart.
+        let mut held = ProbeGuard::new(
+            candidates[entry].provider,
+            Some(candidates[entry].model.as_str()),
+            (selected.is_probe, selected.model_probe),
+        );
 
         // 1. Rewrite model field in JSON body
         if spec.model != ModelField::Absent {
@@ -1017,7 +1024,7 @@ async fn proxy_request(
             Ok(url) => url,
             Err(e) => {
                 error!("Invalid base URL path join for {}: {}", selected.name, e);
-                strategy.release_probes(candidates[entry].provider, &target_model, held);
+                strategy.release_probes(candidates[entry].provider, &target_model, held.take());
                 continue;
             },
         };
@@ -1124,7 +1131,13 @@ async fn proxy_request(
                     {
                         let before = *state.circuit.read().await;
                         strategy
-                            .feedback_entry(state, &target_model, held, Outcome::ModelTimeout, None)
+                            .feedback_entry(
+                                state,
+                                &target_model,
+                                held.take(),
+                                Outcome::ModelTimeout,
+                                None,
+                            )
                             .await;
                         let after = *state.circuit.read().await;
                         telemetry.emit(TelemetryEvent::UpdateStatus {
@@ -1159,7 +1172,7 @@ async fn proxy_request(
                         status_code,
                         app_state.clone(),
                         selected.name.clone(),
-                        (selected.is_probe, selected.model_probe),
+                        held.take(),
                         spec.operation,
                         route_name.clone(),
                         target_model,
@@ -1193,7 +1206,7 @@ async fn proxy_request(
                             .feedback_entry(
                                 target_provider_state,
                                 &target_model,
-                                held,
+                                held.take(),
                                 Outcome::ModelError,
                                 None,
                             )
@@ -1246,7 +1259,7 @@ async fn proxy_request(
                     .feedback_entry(
                         target_provider_state,
                         &target_model,
-                        held,
+                        held.take(),
                         Outcome::Success,
                         None,
                     )
@@ -1362,7 +1375,7 @@ async fn proxy_request(
                     let error_body = res.bytes().await.unwrap_or_default();
                     // Release any lock-free probe permits; circuits stay as
                     // they were so the next request probes again.
-                    strategy.release_probes(candidates[entry].provider, &target_model, held);
+                    strategy.release_probes(candidates[entry].provider, &target_model, held.take());
                     app_state.request_log.record(RequestRecord {
                         ts_ms: unix_millis(),
                         endpoint: spec.operation.to_string(),
@@ -1433,7 +1446,7 @@ async fn proxy_request(
                     .feedback_entry(
                         target_provider_state,
                         &target_model,
-                        held,
+                        held.take(),
                         outcome,
                         retry_after,
                     )
@@ -1471,7 +1484,13 @@ async fn proxy_request(
                 // repeat the wait. The breaker counts it instead.
                 let before = *target_provider_state.circuit.read().await;
                 strategy
-                    .feedback_entry(target_provider_state, &target_model, held, outcome, None)
+                    .feedback_entry(
+                        target_provider_state,
+                        &target_model,
+                        held.take(),
+                        outcome,
+                        None,
+                    )
                     .await;
                 let after = *target_provider_state.circuit.read().await;
                 telemetry.emit(TelemetryEvent::UpdateStatus {

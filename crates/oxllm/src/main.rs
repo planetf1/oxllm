@@ -6293,6 +6293,141 @@ vm = [
         );
     }
 
+    /// A handler future dropped mid-attempt (a client that goes away while
+    /// the upstream hangs) must release the HalfOpen probe permits claimed
+    /// at selection. Before the ProbeGuard they stayed `true` forever:
+    /// HalfOpen admission then skips the scope on every later request, idle
+    /// decay never rehabilitates HalfOpen, and reload shares the flag through
+    /// an Arc, so only a restart cleared it while `/v1/models` kept listing
+    /// the provider as healthy.
+    #[tokio::test]
+    async fn test_probe_permits_released_when_handler_dropped() {
+        // An upstream that accepts the connection and never answers.
+        let hang = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = hang.accept().await {
+                // Keep every connection open; never respond.
+                held.push(stream);
+            }
+        });
+
+        let provider = ProviderState {
+            name: "slow".to_string(),
+            base_url: Url::parse(&format!("http://{}/v1/", hang_addr)).unwrap(),
+            api_key: "k".to_string(),
+            models: vec!["m".to_string()],
+            upstream_timeout_secs: None,
+            cost_per_mtok: None,
+            api: Default::default(),
+            tuning: Default::default(),
+            circuit: Arc::new(RwLock::new(CircuitState::Closed)),
+            consecutive_failures: Arc::new(RwLock::new(0)),
+            rate_limited_until: Arc::new(RwLock::new(None)),
+            last_attempt_time: Arc::new(RwLock::new(None)),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+            manual_disabled: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            successes: AtomicU64::new(0),
+            tokens_input: AtomicU64::new(0),
+            tokens_output: AtomicU64::new(0),
+            model_stats: Arc::new(ModelStats::default()),
+            model_health: Default::default(),
+        };
+        // Both scopes HalfOpen with free probe slots: selection claims both
+        // permits on the way in.
+        let provider_probe = provider.probe_in_flight.clone();
+        let model_health = provider.model_health.get("m");
+        *provider.circuit.write().await = CircuitState::HalfOpen;
+        *model_health.circuit.write().await = CircuitState::HalfOpen;
+
+        let mut vms = std::collections::HashMap::new();
+        vms.insert(
+            "m".to_string(),
+            vec![VirtualModelTarget {
+                provider: "slow".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        let app_state = Arc::new(AppState {
+            providers: vec![provider],
+            virtual_models: vms,
+            aliases: Default::default(),
+            default_model: None,
+            circuit: CircuitConfig::default(),
+            route_stats: Arc::new(ModelStats::default()),
+            policies: std::collections::HashMap::new(),
+            routing_calls: AtomicU64::new(0),
+            api_keys: Vec::new(),
+            session_affinity: Arc::new(SessionAffinity::new(
+                std::time::Duration::from_secs(900),
+                1024,
+            )),
+            session_affinity_header: oxllm_core::state::DEFAULT_SESSION_HEADER.to_string(),
+            response_affinity: Default::default(),
+            server: test_server_config(),
+            reload_health: Default::default(),
+            request_log: Default::default(),
+            http_client: reqwest::Client::builder().build().unwrap(),
+            upstream_timeout_secs: 5,
+        });
+
+        let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
+        let (ttx, _trx) = tokio::sync::mpsc::channel(1024);
+        let rs = ReloadableState {
+            app_state: wr,
+            telemetry: TelemetryClient::new(ttx),
+            start_time: Instant::now(),
+            reloader: Reloader {
+                sender: _ws,
+                config_path: PathBuf::from("."),
+            },
+        };
+        let router = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(routes::create_chat_completions),
+            )
+            .layer(middleware::from_fn(add_request_id))
+            .with_state(rs);
+
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        use tower::ServiceExt;
+        let handler = router.oneshot(request);
+        // Drop the handler future while the upstream hangs: the exact shape
+        // of a client disconnect mid-attempt.
+        let dropped = tokio::time::timeout(std::time::Duration::from_millis(300), handler).await;
+        assert!(
+            dropped.is_err(),
+            "the upstream hangs, so the request must still be in flight"
+        );
+        assert!(
+            !provider_probe.load(std::sync::atomic::Ordering::SeqCst),
+            "provider probe permit must be released when the handler is dropped"
+        );
+        assert!(
+            !model_health
+                .probe_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "model probe permit must be released when the handler is dropped"
+        );
+    }
+
     /// The generated launchd plist carries the resolved binary and config
     /// paths, KeepAlive, and the log path (issue #2).
     #[cfg(target_os = "macos")]
