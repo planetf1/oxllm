@@ -48,6 +48,11 @@ pub struct RequestRecord {
     /// Terminal failure reason, when the request failed.
     pub error: Option<String>,
     pub request_id: String,
+    /// Decision routing outcome, when the request entered a decision
+    /// virtual model. Skipped entirely for every other request, so the
+    /// record shape is unchanged for existing consumers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionRecord>,
 }
 
 /// Bounded ring of recent request records plus a live-tail broadcast.
@@ -779,6 +784,13 @@ pub struct AppState {
     pub reload_health: Arc<ReloadHealth>,
     /// Bounded ring of recent requests plus the live-tail broadcast.
     pub request_log: Arc<RequestLog>,
+    /// Runtime state per decision virtual model (config-derived),
+    /// `[decision.<name>]`. Empty when no decision policies are configured.
+    pub decisions: HashMap<String, Arc<DecisionRuntime>>,
+    /// Session -> last decision outcome, for turn stickiness. Carried across
+    /// reloads like session affinity so a reload does not force every live
+    /// session to re-classify and pay a prompt-cache switch.
+    pub decision_memory: Arc<DecisionMemory>,
 }
 
 /// How a virtual model picks among its healthy candidates.
@@ -791,6 +803,311 @@ pub enum RoutingPolicy {
     Fastest,
     /// Lowest configured cost per 1M output tokens first; latency breaks ties.
     Cheapest,
+    /// Classify with a decision model and route to the outcome's virtual
+    /// model; see `crates/oxllm-core/src/decision.rs` and
+    /// `docs/decision-routing.md`.
+    Decision,
+}
+
+/// Why a decision routed the way it did. Serialized into request records
+/// and used as counter/telemetry attribute keys, so the set is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionReason {
+    Judged,
+    Held,
+    Sticky,
+    Recovered,
+    LowConfidence,
+    JudgeFailed,
+    JudgeFailedHeld,
+    JudgeTimeout,
+    JudgeBusy,
+    BadAnswer,
+    NoInput,
+    UnsupportedEndpoint,
+    DepthCap,
+}
+
+impl DecisionReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DecisionReason::Judged => "judged",
+            DecisionReason::Held => "held",
+            DecisionReason::Sticky => "sticky",
+            DecisionReason::Recovered => "recovered",
+            DecisionReason::LowConfidence => "low_confidence",
+            DecisionReason::JudgeFailed => "judge_failed",
+            DecisionReason::JudgeFailedHeld => "judge_failed_held",
+            DecisionReason::JudgeTimeout => "judge_timeout",
+            DecisionReason::JudgeBusy => "judge_busy",
+            DecisionReason::BadAnswer => "bad_answer",
+            DecisionReason::NoInput => "no_input",
+            DecisionReason::UnsupportedEndpoint => "unsupported_endpoint",
+            DecisionReason::DepthCap => "depth_cap",
+        }
+    }
+
+    /// True when the decision degraded to the fallback because the judge
+    /// could not deliver a usable answer.
+    pub fn is_degraded(&self) -> bool {
+        matches!(
+            self,
+            DecisionReason::JudgeFailed
+                | DecisionReason::JudgeTimeout
+                | DecisionReason::JudgeBusy
+                | DecisionReason::BadAnswer
+        )
+    }
+}
+
+/// One decision hop's outcome, attached to the request record.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DecisionRecord {
+    /// The decision virtual model the client addressed.
+    pub name: String,
+    /// Outcome whose chain served the request.
+    pub outcome: String,
+    /// Argmax winner before any bar or hysteresis, when a judge ran.
+    pub raw_outcome: Option<String>,
+    pub reason: &'static str,
+    /// Probability of `outcome` when a judge ran.
+    pub probability: Option<f64>,
+    /// Judge round-trip in milliseconds, when a judge ran.
+    pub judge_ms: Option<u64>,
+}
+
+/// Config-derived runtime state for one decision virtual model.
+#[derive(Debug)]
+pub struct DecisionRuntime {
+    pub name: String,
+    /// Virtual model serving the systemone judge call.
+    pub judge: String,
+    /// Outcome name -> virtual model.
+    pub outcomes: HashMap<String, String>,
+    /// The uncertainty bucket: outcome used whenever the judge cannot decide.
+    pub fallback_outcome: String,
+    /// Pre-built ordered question object; key order is load-bearing, so it
+    /// is cloned into judge bodies and never rebuilt through a sorted map.
+    pub question: serde_json::Value,
+    pub timeout_ms: u64,
+    pub max_chars: usize,
+    pub context_tags: Vec<String>,
+    pub tie_break: Vec<String>,
+    pub hysteresis_margin: f64,
+    pub min_probability: HashMap<String, f64>,
+    /// Caps in-flight judge tasks so a hung judge cannot pile them up at
+    /// the new-turn rate.
+    pub judge_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Per-outcome request counters, fixed at build (no hot-path locking).
+    pub outcome_counters: HashMap<String, std::sync::atomic::AtomicU64>,
+    /// Per-reason counters (degradations, holds, stickiness).
+    pub reason_counters: HashMap<&'static str, std::sync::atomic::AtomicU64>,
+    /// Consecutive degraded judge attempts, reset on success; surfaced as a
+    /// /status problem at DECISION_DEGRADED_PROBLEM_THRESHOLD.
+    pub consecutive_degraded: std::sync::atomic::AtomicU32,
+    /// Judge round-trip latency (milliseconds).
+    pub judge_latency: Histogram,
+}
+
+/// A /status problem appears after this many consecutive degraded judge
+/// attempts, so a misconfigured judge cannot degrade silently forever.
+pub const DECISION_DEGRADED_PROBLEM_THRESHOLD: u32 = 5;
+
+/// Maximum in-flight judge calls per decision virtual model.
+pub const DECISION_MAX_INFLIGHT_JUDGES: usize = 64;
+
+impl DecisionRuntime {
+    pub fn from_config(name: &str, cfg: &crate::config::DecisionConfig) -> Self {
+        let question = serde_json::json!({
+            "type": "choice",
+            "instructions": cfg.question.instructions,
+            "criteria": cfg.question.criteria,
+        });
+        let reasons = [
+            DecisionReason::Judged,
+            DecisionReason::Held,
+            DecisionReason::Sticky,
+            DecisionReason::Recovered,
+            DecisionReason::LowConfidence,
+            DecisionReason::JudgeFailed,
+            DecisionReason::JudgeFailedHeld,
+            DecisionReason::JudgeTimeout,
+            DecisionReason::JudgeBusy,
+            DecisionReason::BadAnswer,
+            DecisionReason::NoInput,
+            DecisionReason::UnsupportedEndpoint,
+            DecisionReason::DepthCap,
+        ];
+        DecisionRuntime {
+            name: name.to_string(),
+            judge: cfg.judge.clone(),
+            outcomes: cfg.outcomes.clone(),
+            fallback_outcome: cfg.fallback.clone(),
+            question,
+            timeout_ms: cfg.timeout_ms,
+            max_chars: cfg.max_chars,
+            context_tags: cfg.context_tags.clone(),
+            tie_break: cfg.tie_break.clone(),
+            hysteresis_margin: cfg.hysteresis_margin,
+            min_probability: cfg.min_probability.clone(),
+            judge_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                DECISION_MAX_INFLIGHT_JUDGES,
+            )),
+            outcome_counters: cfg
+                .outcomes
+                .keys()
+                .map(|k| (k.clone(), std::sync::atomic::AtomicU64::new(0)))
+                .collect(),
+            reason_counters: reasons
+                .iter()
+                .map(|r| (r.as_str(), std::sync::atomic::AtomicU64::new(0)))
+                .collect(),
+            consecutive_degraded: std::sync::atomic::AtomicU32::new(0),
+            judge_latency: Histogram::default(),
+        }
+    }
+
+    pub fn record_reason(&self, reason: DecisionReason) {
+        if let Some(counter) = self.reason_counters.get(reason.as_str()) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if reason.is_degraded() {
+            self.consecutive_degraded
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.consecutive_degraded
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_outcome(&self, outcome: &str) {
+        if let Some(counter) = self.outcome_counters.get(outcome) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// True when the consecutive-degradation guard should fire.
+    pub fn degraded_problem(&self) -> bool {
+        self.consecutive_degraded
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= DECISION_DEGRADED_PROBLEM_THRESHOLD
+    }
+}
+
+/// A stored decision for one session: the outcome, its probability vector
+/// when a judge produced one, and whether it came from a degraded path.
+#[derive(Debug, Clone)]
+pub struct DecisionSnapshot {
+    pub outcome: String,
+    pub probabilities: Option<serde_json::Map<String, serde_json::Value>>,
+    pub degraded: bool,
+}
+
+/// Session -> last decision outcome, for turn stickiness. Same shape and
+/// limits as [`SessionAffinity`]: a std Mutex over a bounded map, held only
+/// for short O(1) critical sections, never across `.await`. Never touches
+/// the circuit breaker's lock-free `probe_in_flight` permits.
+#[derive(Debug)]
+pub struct DecisionMemory {
+    inner: std::sync::Mutex<DecisionInner>,
+    ttl: std::time::Duration,
+    capacity: usize,
+}
+
+#[derive(Debug, Default)]
+struct DecisionInner {
+    entries: HashMap<u64, DecisionEntry>,
+    clock: u64,
+}
+
+#[derive(Debug)]
+struct DecisionEntry {
+    snapshot: DecisionSnapshot,
+    recency: u64,
+    last_seen: std::time::Instant,
+}
+
+impl Default for DecisionMemory {
+    fn default() -> Self {
+        Self::new(std::time::Duration::from_secs(3600), 4096)
+    }
+}
+
+impl DecisionMemory {
+    pub fn new(ttl: std::time::Duration, capacity: usize) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(DecisionInner::default()),
+            ttl,
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// The stored decision for a key, when fresh. Refreshes recency on hit.
+    pub fn get(&self, key: u64) -> Option<DecisionSnapshot> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let clock = inner.clock + 1;
+        let entry = inner.entries.get_mut(&key)?;
+        if now.duration_since(entry.last_seen) >= self.ttl {
+            inner.entries.remove(&key);
+            return None;
+        }
+        entry.recency = clock;
+        Some(entry.snapshot.clone())
+    }
+
+    /// Stores (or replaces) the decision for a key, evicting expired and
+    /// least-recent entries when over capacity. The eviction scan runs only
+    /// on insert while full; lookups stay O(1).
+    pub fn put(
+        &self,
+        key: u64,
+        outcome: String,
+        probabilities: Option<serde_json::Map<String, serde_json::Value>>,
+        degraded: bool,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        inner.clock += 1;
+        if inner.entries.len() >= self.capacity {
+            inner
+                .entries
+                .retain(|_, e| now.duration_since(e.last_seen) < self.ttl);
+            while inner.entries.len() >= self.capacity {
+                if let Some(oldest) = inner
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.recency)
+                    .map(|(k, _)| *k)
+                {
+                    inner.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        let recency = inner.clock;
+        inner.entries.insert(
+            key,
+            DecisionEntry {
+                snapshot: DecisionSnapshot {
+                    outcome,
+                    probabilities,
+                    degraded,
+                },
+                recency,
+                last_seen: now,
+            },
+        );
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|i| i.entries.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// One routable candidate for a virtual model: the provider, the upstream
@@ -1046,6 +1363,8 @@ mod affinity_tests {
             )),
             session_affinity_header: DEFAULT_SESSION_HEADER.to_string(),
             response_affinity: Default::default(),
+            decisions: HashMap::new(),
+            decision_memory: Arc::new(DecisionMemory::default()),
             http_client: reqwest::Client::new(),
             upstream_timeout_secs: 5,
             server: ServerConfig {
@@ -1084,5 +1403,86 @@ mod affinity_tests {
         assert_eq!(names(Some(ApiFormat::Anthropic)), ["a1", "a2"]);
         // The unfiltered entry point is unchanged.
         assert_eq!(state.resolve_candidates("vm").len(), 3);
+    }
+
+    #[test]
+    fn test_decision_memory_round_trip_and_key_separation() {
+        let memory = DecisionMemory::new(std::time::Duration::from_secs(60), 16);
+        memory.put(1, "complex".to_string(), None, false);
+        assert_eq!(memory.get(1).unwrap().outcome, "complex");
+        // Different key: nothing stored.
+        assert!(memory.get(2).is_none());
+        // Degraded entries round-trip their flag.
+        memory.put(3, "standard".to_string(), None, true);
+        let snap = memory.get(3).unwrap();
+        assert!(snap.degraded);
+        assert_eq!(snap.outcome, "standard");
+    }
+
+    #[test]
+    fn test_decision_memory_ttl_expires() {
+        let memory = DecisionMemory::new(std::time::Duration::from_millis(20), 16);
+        memory.put(1, "easy".to_string(), None, false);
+        assert!(memory.get(1).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(memory.get(1).is_none(), "expired entries must not serve");
+    }
+
+    #[test]
+    fn test_decision_memory_evicts_at_capacity() {
+        let memory = DecisionMemory::new(std::time::Duration::from_secs(60), 4);
+        for i in 0..6u64 {
+            memory.put(i, "easy".to_string(), None, false);
+        }
+        assert!(
+            memory.len() <= 4,
+            "capacity must hold, got {}",
+            memory.len()
+        );
+        // The most recent entry survives.
+        assert_eq!(memory.get(5).unwrap().outcome, "easy");
+        // The oldest was evicted.
+        assert!(memory.get(0).is_none());
+    }
+
+    #[test]
+    fn test_decision_runtime_counters_and_degraded_guard() {
+        let mut criteria = serde_json::Map::new();
+        criteria.insert(
+            "easy".to_string(),
+            serde_json::Value::String("a".to_string()),
+        );
+        let cfg = crate::config::DecisionConfig {
+            judge: "judge".to_string(),
+            fallback: "easy".to_string(),
+            outcomes: HashMap::from([("easy".to_string(), "vm".to_string())]),
+            question: crate::config::DecisionQuestion {
+                instructions: "Classify.".to_string(),
+                criteria,
+            },
+            timeout_ms: 1500,
+            max_chars: 8000,
+            context_tags: Vec::new(),
+            tie_break: Vec::new(),
+            hysteresis_margin: 0.0,
+            min_probability: HashMap::new(),
+        };
+        let runtime = DecisionRuntime::from_config("auto", &cfg);
+        for _ in 0..(DECISION_DEGRADED_PROBLEM_THRESHOLD - 1) {
+            runtime.record_reason(crate::state::DecisionReason::JudgeTimeout);
+        }
+        assert!(!runtime.degraded_problem());
+        runtime.record_reason(crate::state::DecisionReason::JudgeTimeout);
+        assert!(runtime.degraded_problem());
+        // A success resets the consecutive counter.
+        runtime.record_reason(crate::state::DecisionReason::Judged);
+        assert!(!runtime.degraded_problem());
+        // Outcome counters count per outcome.
+        runtime.record_outcome("easy");
+        runtime.record_outcome("easy");
+        assert_eq!(
+            runtime.outcome_counters["easy"].load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
     }
 }

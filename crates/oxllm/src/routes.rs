@@ -14,13 +14,17 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 use oxllm_core::config::ApiFormat;
+use oxllm_core::decision::{
+    cap_text, choose, classify_user_turn, conversation_fingerprint, decision_key, judge_body,
+    last_genuine_user_text, parse_judge_answer, JudgeAnswer, UserTurn,
+};
 use oxllm_core::router::{
     latency_band, order_by_cost, order_by_latency, rotate_within_band, weighted_lottery,
     AdaptivePriorityStrategy, LatencyCandidate, Outcome, ProbeGuard,
 };
 use oxllm_core::state::{
-    unix_millis, AppState, CircuitState, EntryAvailability, ModelStats, ProviderState,
-    RequestRecord, RouteCandidate, RoutingPolicy,
+    unix_millis, AppState, CircuitState, DecisionReason, DecisionRecord, DecisionRuntime,
+    EntryAvailability, ModelStats, ProviderState, RequestRecord, RouteCandidate, RoutingPolicy,
 };
 use oxllm_core::telemetry::{TelemetryClient, TelemetryEvent};
 
@@ -71,6 +75,19 @@ pub async fn list_models(State(app_state): State<Arc<AppState>>) -> impl IntoRes
 
     for (vm_name, targets) in &app_state.virtual_models {
         let mut is_healthy = false;
+
+        // A decision virtual model has no targets of its own; it is listed
+        // when its fallback chain (the one chain it can always reach) is
+        // healthy.
+        let targets = if let Some(runtime) = app_state.decisions.get(vm_name) {
+            runtime
+                .outcomes
+                .get(&runtime.fallback_outcome)
+                .and_then(|vm| app_state.virtual_models.get(vm))
+                .unwrap_or(targets)
+        } else {
+            targets
+        };
 
         for target in targets {
             if let Some(provider) = app_state
@@ -387,7 +404,17 @@ pub async fn get_status(
         .into_iter()
         .map(|route_name| {
             let snap = app_state.route_stats.snapshot(&route_name);
-            let entries = virtual_models.get(&route_name);
+            // A decision virtual model reports its fallback chain's
+            // availability (the one chain the policy can always reach) and
+            // counts targets over the same set, so the fraction stays
+            // meaningful.
+            let entries = match app_state.decisions.get(&route_name) {
+                Some(runtime) => runtime
+                    .outcomes
+                    .get(&runtime.fallback_outcome)
+                    .and_then(|vm| virtual_models.get(vm)),
+                None => virtual_models.get(&route_name),
+            };
             let targets = entries.map_or(0, |e| e.len());
             let available = entries.map_or(0, |e| {
                 e.iter()
@@ -401,6 +428,7 @@ pub async fn get_status(
                     .get(&route_name)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
+                app_state.decisions.get(&route_name),
             );
             RouteSummary {
                 strategy,
@@ -416,6 +444,7 @@ pub async fn get_status(
                 policy: match app_state.policies.get(&route_name) {
                     Some(RoutingPolicy::Fastest) => "fastest".to_string(),
                     Some(RoutingPolicy::Cheapest) => "cheapest".to_string(),
+                    Some(RoutingPolicy::Decision) => "decision".to_string(),
                     _ => "priority".to_string(),
                 },
                 requests: snap.requests,
@@ -456,6 +485,28 @@ pub async fn get_status(
             kind: "reload_failed",
             detail: format!("previous config still serving: {}", err),
         });
+    }
+    // A decision model whose judge keeps failing degrades to the fallback
+    // on every request, which looks like "works" from the outside: surface
+    // it so a misconfigured judge cannot fail silently.
+    let mut decision_names: Vec<&String> = app_state.decisions.keys().collect();
+    decision_names.sort();
+    for name in decision_names {
+        let runtime = &app_state.decisions[name];
+        if runtime.degraded_problem() {
+            problems.push(Problem {
+                scope: "route",
+                name: name.clone(),
+                kind: "degraded",
+                detail: format!(
+                    "decision judge failed {} consecutive times; every request is \
+                     degraded to the fallback outcome",
+                    runtime
+                        .consecutive_degraded
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            });
+        }
     }
     for r in &routes {
         if r.state == "degraded" {
@@ -524,6 +575,7 @@ pub async fn get_status(
 fn describe_strategy(
     policy: Option<RoutingPolicy>,
     targets: &[oxllm_core::config::VirtualModelTarget],
+    decision: Option<&Arc<DecisionRuntime>>,
 ) -> String {
     match policy {
         Some(RoutingPolicy::Fastest) => {
@@ -532,6 +584,14 @@ fn describe_strategy(
         },
         Some(RoutingPolicy::Cheapest) => {
             "cheapest: lowest cost_per_mtok first, latency breaks ties".to_string()
+        },
+        Some(RoutingPolicy::Decision) => {
+            let outcomes = decision.map(|rt| rt.outcomes.len()).unwrap_or(0);
+            format!(
+                "decision: classifies each new user turn with the judge and routes \
+                 to one of {} outcome chains; judge failures degrade to the fallback",
+                outcomes
+            )
         },
         _ => {
             let weighted = targets.iter().any(|t| t.weight.is_some());
@@ -607,6 +667,271 @@ fn session_key(app_state: &AppState, headers: &HeaderMap, payload: &Value) -> Op
                 .filter(|s| !s.is_empty())
                 .map(String::from)
         })
+}
+
+/// Type-erased judge dispatch. `decide` re-enters `proxy_request`, which
+/// (through the decision hook) calls `decide`: the recursion is broken by
+/// boxing the future so the compiler needs no auto-trait proof. The spec
+/// consts are `'static`.
+fn judge_dispatch(
+    app_state: Arc<AppState>,
+    telemetry: TelemetryClient,
+    request_id: String,
+    body: Bytes,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'static>> {
+    Box::pin(proxy_request(
+        &JUDGE_SPEC,
+        app_state,
+        telemetry,
+        request_id,
+        HeaderMap::new(),
+        body,
+    ))
+}
+
+/// Calls the judge through the normal proxy path (model rewrite, circuit
+/// breaking, failover, its own request records). Runs in a spawned task so
+/// the wait can time out without dropping the attempt mid-flight (which
+/// would strand probe permits); the task itself is bounded by the judge
+/// providers' upstream timeouts. A semaphore permit moves into the task, so
+/// in-flight judge calls stay capped even past the decision timeout.
+async fn call_judge(
+    ctx: &DecisionCtx<'_>,
+    text: &str,
+) -> Result<(JudgeAnswer, u64), DecisionReason> {
+    let runtime = ctx.runtime;
+    let permit = runtime
+        .judge_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| DecisionReason::JudgeBusy)?;
+    let prompt = cap_text(text, runtime.max_chars);
+    let body = Bytes::from(
+        serde_json::to_vec(&judge_body(runtime, &prompt)).map_err(|_| DecisionReason::BadAnswer)?,
+    );
+    let judge_request_id = format!("{}.judge", ctx.request_id);
+    let judge_state = Arc::clone(ctx.app_state);
+    let judge_telemetry = ctx.telemetry.clone();
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        judge_dispatch(judge_state, judge_telemetry, judge_request_id, body).await
+    });
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(std::time::Duration::from_millis(runtime.timeout_ms), task)
+        .await
+        .map_err(|_| DecisionReason::JudgeTimeout)?
+        .map_err(|_| DecisionReason::JudgeFailed)?;
+    if !response.status().is_success() {
+        return Err(DecisionReason::JudgeFailed);
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .map_err(|_| DecisionReason::BadAnswer)?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| DecisionReason::BadAnswer)?;
+    let answer = parse_judge_answer(&value).ok_or(DecisionReason::BadAnswer)?;
+    Ok((answer, started.elapsed().as_millis() as u64))
+}
+
+/// One decision hop's outcome: what was chosen, why, and what the judge
+/// said, for storage and the request record.
+struct DecisionOutcome {
+    outcome: String,
+    raw_outcome: Option<String>,
+    reason: DecisionReason,
+    probability: Option<f64>,
+    probabilities: Option<serde_json::Map<String, Value>>,
+    judge_ms: Option<u64>,
+}
+
+/// Context threaded through one decision hop.
+struct DecisionCtx<'a> {
+    app_state: &'a Arc<AppState>,
+    runtime: &'a Arc<DecisionRuntime>,
+    telemetry: &'a TelemetryClient,
+    request_id: &'a str,
+}
+
+/// Classifies with the judge and applies selection (bars, hysteresis).
+/// `recovered` marks a continuation classified for the first time.
+async fn judge_and_choose(
+    ctx: &DecisionCtx<'_>,
+    text: &str,
+    incumbent: Option<&oxllm_core::state::DecisionSnapshot>,
+    recovered: bool,
+) -> DecisionOutcome {
+    let runtime = ctx.runtime;
+    match call_judge(ctx, text).await {
+        Ok((answer, judge_ms)) => {
+            runtime.judge_latency.record(judge_ms);
+            let choice = choose(runtime, &answer.probabilities, incumbent);
+            let reason = if recovered && choice.reason == DecisionReason::Judged {
+                DecisionReason::Recovered
+            } else {
+                choice.reason
+            };
+            DecisionOutcome {
+                outcome: choice.outcome,
+                raw_outcome: Some(choice.raw_outcome),
+                reason,
+                probability: choice.probability,
+                probabilities: Some(answer.probabilities),
+                judge_ms: Some(judge_ms),
+            }
+        },
+        Err(reason) => {
+            // A judge failure never fails the request: hold the incumbent
+            // when one exists (avoiding a needless chain switch), else
+            // degrade to the fallback.
+            match incumbent {
+                Some(snap) if !snap.degraded => DecisionOutcome {
+                    outcome: snap.outcome.clone(),
+                    raw_outcome: None,
+                    reason: DecisionReason::JudgeFailedHeld,
+                    probability: None,
+                    probabilities: snap.probabilities.clone(),
+                    judge_ms: None,
+                },
+                _ => DecisionOutcome {
+                    outcome: runtime.fallback_outcome.clone(),
+                    raw_outcome: None,
+                    reason,
+                    probability: None,
+                    probabilities: None,
+                    judge_ms: None,
+                },
+            }
+        },
+    }
+}
+
+/// One decision hop: classify the request (or reuse the session's
+/// incumbent) and resolve the outcome to its virtual model. Degrades, never
+/// fails: every judge failure ends at the configured fallback outcome.
+/// Counters, telemetry and session memory are recorded here, so the outer
+/// request pipeline only sees the resolved target.
+async fn decide(
+    ctx: &DecisionCtx<'_>,
+    spec: &EndpointSpec,
+    headers: &HeaderMap,
+    payload: &Value,
+) -> (String, DecisionRecord) {
+    let app_state = ctx.app_state;
+    let runtime = ctx.runtime;
+    let telemetry = ctx.telemetry;
+    let request_id = ctx.request_id;
+    let sticky = |snap: &oxllm_core::state::DecisionSnapshot| DecisionOutcome {
+        outcome: snap.outcome.clone(),
+        raw_outcome: None,
+        reason: DecisionReason::Sticky,
+        probability: None,
+        probabilities: snap.probabilities.clone(),
+        judge_ms: None,
+    };
+    let no_input = || DecisionOutcome {
+        outcome: runtime.fallback_outcome.clone(),
+        raw_outcome: None,
+        reason: DecisionReason::NoInput,
+        probability: None,
+        probabilities: None,
+        judge_ms: None,
+    };
+
+    let session = session_key(app_state, headers, payload);
+    let fingerprint = conversation_fingerprint(payload, spec.api);
+    let key = decision_key(&runtime.name, session.as_deref(), fingerprint);
+    let incumbent = app_state.decision_memory.get(key);
+
+    let result = if std::ptr::eq(spec, &COUNT_TOKENS_SPEC) {
+        // Sticky-only: the client must count tokens against the model that
+        // serves its session, never a judged fallback.
+        match &incumbent {
+            Some(snap) => sticky(snap),
+            None => no_input(),
+        }
+    } else if std::ptr::eq(spec, &CHAT_SPEC) || std::ptr::eq(spec, &MESSAGES_SPEC) {
+        match classify_user_turn(payload, spec.api, &runtime.context_tags) {
+            UserTurn::New(text) => judge_and_choose(ctx, &text, incumbent.as_ref(), false).await,
+            UserTurn::Continuation => match &incumbent {
+                Some(snap) => sticky(snap),
+                None => {
+                    // A continuation with no incumbent (keyless start,
+                    // restart, reload): classify the last genuine user text
+                    // once and store it.
+                    match last_genuine_user_text(payload, spec.api, &runtime.context_tags) {
+                        Some(text) => judge_and_choose(ctx, &text, None, true).await,
+                        None => no_input(),
+                    }
+                },
+            },
+            UserTurn::None => match &incumbent {
+                Some(snap) => sticky(snap),
+                None => no_input(),
+            },
+        }
+    } else {
+        DecisionOutcome {
+            outcome: runtime.fallback_outcome.clone(),
+            raw_outcome: None,
+            reason: DecisionReason::UnsupportedEndpoint,
+            probability: None,
+            probabilities: None,
+            judge_ms: None,
+        }
+    };
+
+    runtime.record_reason(result.reason);
+    runtime.record_outcome(&result.outcome);
+
+    // Refresh the session's incumbent (or store the new one). A judge
+    // failure without an incumbent is stored degraded, so tool steps after
+    // a dead judge do not retry it; the next new turn does.
+    let store_probs = result
+        .probabilities
+        .clone()
+        .or_else(|| incumbent.as_ref().and_then(|s| s.probabilities.clone()));
+    app_state.decision_memory.put(
+        key,
+        result.outcome.clone(),
+        store_probs,
+        result.reason.is_degraded(),
+    );
+
+    let (trace_id, parent_span_id) = extract_traceparent(headers);
+    telemetry.emit(TelemetryEvent::RecordDecision {
+        name: runtime.name.clone(),
+        outcome: result.outcome.clone(),
+        reason: result.reason.as_str().to_string(),
+        judge_duration: result.judge_ms.map(std::time::Duration::from_millis),
+        request_id: request_id.to_string(),
+        trace_id,
+        parent_span_id,
+    });
+    debug!(
+        request_id = %request_id,
+        "decision '{}' routed to '{}' ({}, probabilities {:?})",
+        runtime.name,
+        result.outcome,
+        result.reason.as_str(),
+        result
+            .probabilities
+            .as_ref()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_f64())).collect::<Vec<_>>())
+    );
+
+    let target = runtime
+        .outcomes
+        .get(&result.outcome)
+        .cloned()
+        .unwrap_or_else(|| runtime.name.clone());
+    let record = DecisionRecord {
+        name: runtime.name.clone(),
+        outcome: result.outcome,
+        raw_outcome: result.raw_outcome,
+        reason: result.reason.as_str(),
+        probability: result.probability,
+        judge_ms: result.judge_ms,
+    };
+    (target, record)
 }
 
 /// Applies sticky affinity (when a session key is present and its pin is
@@ -750,6 +1075,11 @@ struct EndpointSpec {
     stateful: bool,
     /// Where the virtual model comes from.
     model: ModelField,
+    /// When set, upstream error bodies are never copied into the terminal
+    /// request record's `error` field (the status code and a fixed reason
+    /// are recorded instead). Used by the decision policy's judge calls:
+    /// upstream error bodies can echo the classified prompt.
+    redact_upstream_errors: bool,
 }
 
 /// How an endpoint names its virtual model.
@@ -857,6 +1187,55 @@ async fn proxy_request(
             )
         },
     };
+    // Decision routing: a decision virtual model classifies the request
+    // (System One judge, with its own failover) and re-routes to the
+    // virtual model mapped to the winning outcome before candidates are
+    // resolved. Config validation bounds the chain; the hop counter is a
+    // defensive backstop for a state/config divergence across reload.
+    let mut route_name = route_name;
+    let mut decision_record: Option<DecisionRecord> = None;
+    let mut decision_hops = 0usize;
+    while app_state.policies.get(&route_name) == Some(&RoutingPolicy::Decision) {
+        let Some(runtime) = app_state.decisions.get(&route_name).cloned() else {
+            error!(
+                request_id = %request_id,
+                "decision policy for '{}' has no matching [decision.{}] state",
+                route_name, route_name
+            );
+            break;
+        };
+        if decision_hops >= oxllm_core::config::MAX_DECISION_DEPTH {
+            let fallback = runtime
+                .outcomes
+                .get(&runtime.fallback_outcome)
+                .cloned()
+                .unwrap_or_else(|| route_name.clone());
+            warn!(
+                request_id = %request_id,
+                "decision chain from '{}' hit the depth cap; routing to '{}'",
+                decision_record
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| route_name.clone()),
+                fallback
+            );
+            runtime.record_reason(DecisionReason::DepthCap);
+            route_name = fallback;
+            break;
+        }
+        let ctx = DecisionCtx {
+            app_state: &app_state,
+            runtime: &runtime,
+            telemetry: &telemetry,
+            request_id: &request_id,
+        };
+        let (target, record) = decide(&ctx, spec, &headers, &payload).await;
+        if decision_record.is_none() {
+            decision_record = Some(record);
+        }
+        route_name = target;
+        decision_hops += 1;
+    }
     // Providers speaking another wire format are skipped, not errored on.
     let candidates = app_state.resolve_candidates_for(&route_name, Some(spec.api));
     if candidates.is_empty() {
@@ -1184,6 +1563,7 @@ async fn proxy_request(
                         attempts,
                         spec.api,
                         spec.stateful,
+                        decision_record.clone(),
                     )
                     .into_response();
                 }
@@ -1345,6 +1725,7 @@ async fn proxy_request(
                     streamed: false,
                     error: None,
                     request_id: request_id.clone(),
+                    decision: decision_record.clone(),
                 });
 
                 let mut response = Response::new(Body::from(res_body));
@@ -1389,6 +1770,7 @@ async fn proxy_request(
                         streamed: false,
                         error: Some(String::from_utf8_lossy(&error_body).to_string()),
                         request_id: request_id.clone(),
+                        decision: decision_record.clone(),
                     });
                     let mut response = Response::new(Body::from(error_body));
                     *response.status_mut() =
@@ -1559,8 +1941,15 @@ async fn proxy_request(
         latency_ms: start_time.elapsed().as_millis() as u64,
         ttft_ms: None,
         streamed: false,
-        error: Some(last_upstream_error),
+        error: if spec.redact_upstream_errors {
+            // Judge calls: upstream error bodies can echo the classified
+            // prompt, so never record them.
+            Some(format!("upstream status {}", last_failed_status))
+        } else {
+            Some(last_upstream_error)
+        },
         request_id: request_id.clone(),
+        decision: decision_record.clone(),
     });
     error_response(spec.api, &message, "server_error", StatusCode::BAD_GATEWAY)
 }
@@ -1573,6 +1962,7 @@ const EMBEDDINGS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    redact_upstream_errors: false,
 };
 
 /// POST /v1/embeddings
@@ -1604,6 +1994,7 @@ const DECISIONS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    redact_upstream_errors: false,
 };
 
 /// POST /v1/decisions
@@ -1639,6 +2030,21 @@ const SYSTEMONE_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    redact_upstream_errors: false,
+};
+
+/// The decision policy's judge calls: the systemone endpoint with upstream
+/// error bodies kept out of request records (they can echo the classified
+/// prompt). Same path, format and failover as `SYSTEMONE_SPEC`.
+const JUDGE_SPEC: EndpointSpec = EndpointSpec {
+    path: "systemone",
+    operation: "systemone",
+    failure_noun: "systemone",
+    streaming: false,
+    api: ApiFormat::Openai,
+    stateful: false,
+    model: ModelField::Required,
+    redact_upstream_errors: true,
 };
 
 /// POST /v1/systemone
@@ -1673,6 +2079,7 @@ const COMPLETIONS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    redact_upstream_errors: false,
 };
 
 /// POST /v1/completions
@@ -1705,6 +2112,7 @@ const CHAT_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: false,
     model: ModelField::Required,
+    redact_upstream_errors: false,
 };
 
 /// POST /v1/chat/completions
@@ -1727,6 +2135,7 @@ const MESSAGES_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Anthropic,
     stateful: false,
     model: ModelField::Required,
+    redact_upstream_errors: false,
 };
 
 /// POST /v1/messages
@@ -1758,6 +2167,7 @@ const COUNT_TOKENS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Anthropic,
     stateful: false,
     model: ModelField::Required,
+    redact_upstream_errors: false,
 };
 
 /// POST /v1/messages/count_tokens
@@ -1804,6 +2214,7 @@ fn stream_upstream_body(
     attempts: u32,
     api: ApiFormat,
     stateful: bool,
+    decision: Option<DecisionRecord>,
 ) -> Response {
     let duration = start_time.elapsed();
 
@@ -1946,6 +2357,7 @@ fn stream_upstream_body(
                 Some("stream failed".to_string())
             },
             request_id,
+            decision,
         });
     });
 
@@ -2264,6 +2676,7 @@ const RESPONSES_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: true,
     model: ModelField::Required,
+    redact_upstream_errors: false,
 };
 
 /// `model` is optional on compact and input_tokens; when absent oxllm
@@ -2276,6 +2689,7 @@ const RESPONSES_COMPACT_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: true,
     model: ModelField::Optional,
+    redact_upstream_errors: false,
 };
 
 const RESPONSES_INPUT_TOKENS_SPEC: EndpointSpec = EndpointSpec {
@@ -2286,6 +2700,7 @@ const RESPONSES_INPUT_TOKENS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: true,
     model: ModelField::Optional,
+    redact_upstream_errors: false,
 };
 
 /// A new conversation has no state yet, so it routes and fails over like
@@ -2299,6 +2714,7 @@ const CONVERSATIONS_SPEC: EndpointSpec = EndpointSpec {
     api: ApiFormat::Openai,
     stateful: true,
     model: ModelField::Absent,
+    redact_upstream_errors: false,
 };
 
 /// POST /v1/responses
@@ -2770,6 +3186,7 @@ async fn forward_to_state_owner(
         route: String::new(),
         model: String::new(),
         provider: provider.name.clone(),
+        decision: None,
         status: status.as_u16(),
         attempts: 1,
         latency_ms: start.elapsed().as_millis() as u64,

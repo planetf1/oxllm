@@ -1,8 +1,11 @@
 # Decision routing (`policy = "decision"`)
 
-Status: design, phase 1, revision 2 (after three independent reviews:
-code accuracy, routing semantics, failure modes). Nothing here is
-implemented. Remaining open points are in [Open questions](#open-questions).
+Status: implemented on `feat/decision-policy` (phase 2), stacked on
+`fix/probe-permit-drop-guard`. Revision 2 followed three independent
+reviews (code accuracy, routing semantics, failure modes); revision 3
+folded a fourth (cold Opus) and the owner's four decisions. Deferred
+items are listed at the end; remaining open points in
+[Open questions](#open-questions).
 
 ## Summary
 

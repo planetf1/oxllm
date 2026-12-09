@@ -51,6 +51,20 @@ pub enum TelemetryEvent {
         /// Cooldown in seconds when opened; None when closed.
         cooldown_secs: Option<u64>,
     },
+    /// A decision policy routed a request: which outcome won and why.
+    RecordDecision {
+        /// Decision virtual model name.
+        name: String,
+        /// Winning outcome.
+        outcome: String,
+        /// Why: judged, held, sticky, judge_timeout, ...
+        reason: String,
+        /// Judge round-trip duration, when a judge ran.
+        judge_duration: Option<std::time::Duration>,
+        request_id: String,
+        trace_id: Option<String>,
+        parent_span_id: Option<String>,
+    },
 }
 
 /// Lean, cloneable client handle exposed to the Axum router pipelines.
@@ -85,6 +99,8 @@ pub struct TelemetryWorker {
     ttft_histogram: Histogram<f64>,
     tokens_consumed_counter: Counter<u64>,
     circuit_transitions_counter: Counter<u64>,
+    decision_outcomes_counter: Counter<u64>,
+    decision_judge_histogram: Histogram<f64>,
 }
 
 /// Full OTLP/HTTP URL for one signal. The exporter's `with_endpoint` uses the
@@ -180,6 +196,21 @@ impl TelemetryWorker {
                          direction=closed means it recovered.",
                     )
                     .build();
+                let decision_outcomes_counter = meter
+                    .u64_counter("llm_proxy.decision.outcomes")
+                    .with_description(
+                        "Decision routing outcomes, by decision model, outcome and reason",
+                    )
+                    .build();
+                let decision_judge_histogram = meter
+                    .f64_histogram("llm_proxy.decision.judge.duration")
+                    .with_description("Decision model (judge) round-trip latency")
+                    .with_unit("ms")
+                    .with_boundaries(vec![
+                        25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0,
+                        30_000.0,
+                    ])
+                    .build();
 
                 let mut worker = Self {
                     rx,
@@ -188,6 +219,8 @@ impl TelemetryWorker {
                     ttft_histogram,
                     tokens_consumed_counter,
                     circuit_transitions_counter,
+                    decision_outcomes_counter,
+                    decision_judge_histogram,
                 };
                 Ok(tokio::spawn(async move {
                     worker.run_loop().await;
@@ -394,6 +427,26 @@ impl TelemetryWorker {
                         attrs.push(KeyValue::new("circuit.cooldown_secs", secs as i64));
                     }
                     self.circuit_transitions_counter.add(1, &attrs);
+                },
+                TelemetryEvent::RecordDecision {
+                    name,
+                    outcome,
+                    reason,
+                    judge_duration,
+                    request_id: _,
+                    trace_id: _,
+                    parent_span_id: _,
+                } => {
+                    let attrs = vec![
+                        KeyValue::new("decision.name", name),
+                        KeyValue::new("decision.outcome", outcome),
+                        KeyValue::new("decision.reason", reason),
+                    ];
+                    self.decision_outcomes_counter.add(1, &attrs);
+                    if let Some(duration) = judge_duration {
+                        self.decision_judge_histogram
+                            .record(duration.as_secs_f64() * 1000.0, &attrs);
+                    }
                 },
             }
         }
