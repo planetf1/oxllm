@@ -436,6 +436,69 @@ the fallback chain, exhausted), but never *because of the judge*.
   consecutive judge failures (last: judge_timeout)` and health reads
   `degraded`. Lock-free, no window bookkeeping.
 
+## Multiple decision models
+
+Any number of named decision routers can coexist: one `[decision.<name>]`
+table per model, each with its own question, outcome set, judge pool, bars
+and stickiness. `AppState.decisions` is keyed by name, the session memory
+key includes the name, and validation checks every table independently (a
+bad second table is rejected while the first is fine). `auto` is only the
+conventional name for the general-purpose router; `docs` below is a second
+one that routes prose-versus-code work with a different question and its
+own chains.
+
+```toml
+[policies]
+auto = "decision"
+docs = "decision"
+
+[virtual_models]
+judge     = [{ provider = "local-llama", model = "decision-model" }]
+easy      = [{ provider = "small-host", model = "granite-4.0-h-small" }]
+standard  = [{ provider = "mid-host",   model = "qwen3-coder" }]
+complex   = [{ provider = "big-host",   model = "qwen3-coder-480b" }]
+prose     = [{ provider = "mid-host",   model = "qwen3-coder" }]
+code      = [{ provider = "mid-host",   model = "qwen3-coder" }]
+auto      = []
+docs      = []
+
+[decision.auto]
+judge      = "judge"
+fallback   = "standard"
+[decision.auto.outcomes]
+easy     = "easy"
+standard = "standard"
+complex  = "complex"
+[decision.auto.question]
+instructions = "Classify the software-engineering request in `prompt`."
+[decision.auto.question.criteria]
+easy     = "Factual Q&A, lookups, trivial one-line edits"
+standard = "Ordinary features, fixes, reviews, bounded refactors"
+complex  = "Design decisions, cross-cutting changes, hard debugging"
+
+[decision.docs]
+judge      = "judge"
+fallback   = "code"
+[decision.docs.outcomes]
+prose = "prose"
+code  = "code"
+[decision.docs.question]
+instructions = "Is the request in `prompt` primarily prose writing or code work?"
+[decision.docs.question.criteria]
+prose = "Documentation, reports, READMEs, user-facing writing"
+code  = "Coding, debugging, testing, refactoring"
+
+# Client-facing wiring: a client built for GPT names gets the general
+# router; a plugin that knows about the docs router names it directly.
+[aliases]
+gpt-4o = "auto"
+```
+
+Each model's session memory is isolated by name, so one conversation can
+use both (the same `x-session-id` through `auto` and `docs` keeps two
+independent incumbents). Clients reach a router by its virtual model name,
+through `[aliases]`, or via `server.default_model`.
+
 ## Status and model listing
 
 An empty `auto = []` would otherwise read as broken: `RouteSummary` computes

@@ -10179,4 +10179,324 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             "the Anthropic continuation must be sticky"
         );
     }
+
+    /// Two decision virtual models in one state: different questions,
+    /// different outcome chains, isolated decision memory (the same session
+    /// id through both keeps independent incumbents), and both visible in
+    /// /status with policy "decision".
+    #[tokio::test]
+    async fn test_two_decision_models_route_independently() {
+        let chat = |content: &str| {
+            format!(
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"{}"}}}}],"usage":{{"prompt_tokens":1,"completion_tokens":1}}}}"#,
+                content
+            )
+        };
+        let judge_answer = |choice: &str| {
+            format!(
+                r#"{{"answers":{{"tier":{{"type":"choice","choice":"{}","probabilities":{{"complex":0.9,"prose":0.9,"easy":0.05,"code":0.05}}}}}},"usage":{{"input_tokens":10,"output_tokens":0}}}}"#,
+                choice
+            )
+        };
+        // Six stub upstreams: one judge per decision model, four outcome
+        // chains, each answering with a distinct marker.
+        let judge_auto_recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let judge_docs_recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let judge_auto_addr = spawn_recording_upstream(
+            vec![
+                http_response(&judge_answer("complex")),
+                http_response(&judge_answer("complex")),
+            ],
+            judge_auto_recorded.clone(),
+        )
+        .await;
+        let judge_docs_addr = spawn_recording_upstream(
+            vec![
+                http_response(&judge_answer("prose")),
+                http_response(&judge_answer("prose")),
+            ],
+            judge_docs_recorded.clone(),
+        )
+        .await;
+        let complex_addr = spawn_recording_upstream(
+            vec![http_response(&chat("from-complex")); 4],
+            Default::default(),
+        )
+        .await;
+        let standard_addr = spawn_recording_upstream(
+            vec![http_response(&chat("from-standard")); 4],
+            Default::default(),
+        )
+        .await;
+        let prose_addr = spawn_recording_upstream(
+            vec![http_response(&chat("from-prose")); 4],
+            Default::default(),
+        )
+        .await;
+        let code_addr = spawn_recording_upstream(
+            vec![http_response(&chat("from-code")); 4],
+            Default::default(),
+        )
+        .await;
+
+        let mk = |name: &str, addr: SocketAddr, model: &str| ProviderState {
+            name: name.to_string(),
+            base_url: Url::parse(&format!("http://{}/v1/", addr)).unwrap(),
+            api_key: "k".to_string(),
+            models: vec![model.to_string()],
+            upstream_timeout_secs: None,
+            cost_per_mtok: None,
+            api: Default::default(),
+            tuning: Default::default(),
+            circuit: Arc::new(RwLock::new(CircuitState::Closed)),
+            consecutive_failures: Arc::new(RwLock::new(0)),
+            rate_limited_until: Arc::new(RwLock::new(None)),
+            last_attempt_time: Arc::new(RwLock::new(None)),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+            manual_disabled: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            successes: AtomicU64::new(0),
+            tokens_input: AtomicU64::new(0),
+            tokens_output: AtomicU64::new(0),
+            model_stats: Arc::new(ModelStats::default()),
+            model_health: Default::default(),
+        };
+        let target = |provider: &str, model: &str| VirtualModelTarget {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            priority: None,
+            weight: None,
+            virtual_ref: None,
+        };
+        let mut criteria = serde_json::Map::new();
+        for (k, v) in [("easy", "a"), ("standard", "b"), ("complex", "c")] {
+            criteria.insert(k.to_string(), serde_json::json!(v));
+        }
+        let auto_cfg = oxllm_core::config::DecisionConfig {
+            judge: "judge-auto".to_string(),
+            fallback: "standard".to_string(),
+            outcomes: std::collections::HashMap::from([
+                ("easy".to_string(), "easy".to_string()),
+                ("standard".to_string(), "standard".to_string()),
+                ("complex".to_string(), "complex".to_string()),
+            ]),
+            question: oxllm_core::config::DecisionQuestion {
+                instructions: "Classify difficulty.".to_string(),
+                criteria,
+            },
+            timeout_ms: 1500,
+            max_chars: 8000,
+            context_tags: Vec::new(),
+            tie_break: Vec::new(),
+            hysteresis_margin: 0.0,
+            min_probability: std::collections::HashMap::new(),
+        };
+        let mut docs_criteria = serde_json::Map::new();
+        docs_criteria.insert("prose".to_string(), serde_json::json!("writing"));
+        docs_criteria.insert("code".to_string(), serde_json::json!("coding"));
+        let docs_cfg = oxllm_core::config::DecisionConfig {
+            judge: "judge-docs".to_string(),
+            fallback: "code".to_string(),
+            outcomes: std::collections::HashMap::from([
+                ("prose".to_string(), "prose".to_string()),
+                ("code".to_string(), "code".to_string()),
+            ]),
+            question: oxllm_core::config::DecisionQuestion {
+                instructions: "Prose or code?".to_string(),
+                criteria: docs_criteria,
+            },
+            timeout_ms: 1500,
+            max_chars: 8000,
+            context_tags: Vec::new(),
+            tie_break: Vec::new(),
+            hysteresis_margin: 0.0,
+            min_probability: std::collections::HashMap::new(),
+        };
+        let mut vms = std::collections::HashMap::new();
+        vms.insert("judge-auto".to_string(), vec![target("judge-auto-p", "jm")]);
+        vms.insert("judge-docs".to_string(), vec![target("judge-docs-p", "jm")]);
+        vms.insert("easy".to_string(), vec![target("complex-p", "cm")]);
+        vms.insert("standard".to_string(), vec![target("standard-p", "sm")]);
+        vms.insert("complex".to_string(), vec![target("complex-p", "cm")]);
+        vms.insert("prose".to_string(), vec![target("prose-p", "pm")]);
+        vms.insert("code".to_string(), vec![target("code-p", "km")]);
+        vms.insert("auto".to_string(), Vec::new());
+        vms.insert("docs".to_string(), Vec::new());
+        let mut policies = std::collections::HashMap::new();
+        policies.insert("auto".to_string(), RoutingPolicy::Decision);
+        policies.insert("docs".to_string(), RoutingPolicy::Decision);
+        let mut decisions = std::collections::HashMap::new();
+        decisions.insert(
+            "auto".to_string(),
+            Arc::new(DecisionRuntime::from_config("auto", &auto_cfg)),
+        );
+        decisions.insert(
+            "docs".to_string(),
+            Arc::new(DecisionRuntime::from_config("docs", &docs_cfg)),
+        );
+        let app_state = Arc::new(AppState {
+            providers: vec![
+                mk("judge-auto-p", judge_auto_addr, "jm"),
+                mk("judge-docs-p", judge_docs_addr, "jm"),
+                mk("complex-p", complex_addr, "cm"),
+                mk("standard-p", standard_addr, "sm"),
+                mk("prose-p", prose_addr, "pm"),
+                mk("code-p", code_addr, "km"),
+            ],
+            virtual_models: vms,
+            aliases: std::collections::HashMap::from([("gpt-4o".to_string(), "auto".to_string())]),
+            default_model: None,
+            circuit: CircuitConfig::default(),
+            route_stats: Arc::new(ModelStats::default()),
+            policies,
+            routing_calls: AtomicU64::new(0),
+            api_keys: Vec::new(),
+            session_affinity: Arc::new(SessionAffinity::new(
+                std::time::Duration::from_secs(900),
+                1024,
+            )),
+            session_affinity_header: oxllm_core::state::DEFAULT_SESSION_HEADER.to_string(),
+            response_affinity: Default::default(),
+            decisions,
+            decision_memory: Default::default(),
+            server: test_server_config(),
+            reload_health: Default::default(),
+            request_log: Default::default(),
+            http_client: reqwest::Client::builder().build().unwrap(),
+            upstream_timeout_secs: 2,
+        });
+
+        let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
+        let (ttx, _trx) = tokio::sync::mpsc::channel(1024);
+        let rs = ReloadableState {
+            app_state: wr,
+            telemetry: TelemetryClient::new(ttx),
+            start_time: Instant::now(),
+            reloader: Reloader {
+                sender: _ws,
+                config_path: PathBuf::from("."),
+            },
+        };
+        let router = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(routes::create_chat_completions),
+            )
+            .route("/status", axum::routing::get(routes::get_status))
+            .layer(middleware::from_fn(add_request_id))
+            .with_state(rs);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let body = |model: &str| {
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "the same request text"}]
+            })
+            .to_string()
+        };
+
+        // Through auto: judged complex, served by the complex chain.
+        let res = client
+            .post(format!("http://{}/v1/chat/completions", proxy_addr))
+            .header("x-session-id", "shared")
+            .header("content-type", "application/json")
+            .body(body("auto"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let json: Value = res.json().await.unwrap();
+        assert_eq!(json["choices"][0]["message"]["content"], "from-complex");
+
+        // Through docs, SAME session id: judged prose by its own question,
+        // served by the prose chain. The memories must not cross-talk.
+        let res = client
+            .post(format!("http://{}/v1/chat/completions", proxy_addr))
+            .header("x-session-id", "shared")
+            .header("content-type", "application/json")
+            .body(body("docs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let json: Value = res.json().await.unwrap();
+        assert_eq!(json["choices"][0]["message"]["content"], "from-prose");
+        assert_eq!(
+            judge_auto_recorded.lock().await.len(),
+            1,
+            "the docs model must use its own judge, not auto's"
+        );
+        assert_eq!(judge_docs_recorded.lock().await.len(), 1);
+
+        // Continuations through both, same session: each keeps its own
+        // incumbent without a new judge call on either side.
+        let continuation = |model: &str| {
+            serde_json::json!({
+                "model": model,
+                "messages": [
+                    {"role": "user", "content": "the same request text"},
+                    {"role": "assistant", "content": "ok", "tool_calls": []},
+                    {"role": "tool", "content": "42"}
+                ]
+            })
+            .to_string()
+        };
+        for model in ["auto", "docs"] {
+            let res = client
+                .post(format!("http://{}/v1/chat/completions", proxy_addr))
+                .header("x-session-id", "shared")
+                .header("content-type", "application/json")
+                .body(continuation(model))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            let json: Value = res.json().await.unwrap();
+            let expected = if model == "auto" {
+                "from-complex"
+            } else {
+                "from-prose"
+            };
+            assert_eq!(
+                json["choices"][0]["message"]["content"], expected,
+                "{model} must keep its own incumbent"
+            );
+        }
+        assert_eq!(judge_auto_recorded.lock().await.len(), 1);
+        assert_eq!(judge_docs_recorded.lock().await.len(), 1);
+
+        // The alias wires a client-facing name to the general router.
+        let res = client
+            .post(format!("http://{}/v1/chat/completions", proxy_addr))
+            .header("content-type", "application/json")
+            .body(body("gpt-4o"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        // Both decision routes appear in /status with policy "decision".
+        let status: Value = client
+            .get(format!("http://{}/status", proxy_addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for name in ["auto", "docs"] {
+            let route = status["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["route"] == name)
+                .unwrap_or_else(|| panic!("no status route for {name}"));
+            assert_eq!(route["policy"], "decision");
+        }
+    }
 }

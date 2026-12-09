@@ -1978,6 +1978,51 @@ margin = 0.3
     }
 
     #[test]
+    fn test_decision_validation_checks_each_table_independently() {
+        // A valid first table must not mask a broken second one: every
+        // [decision.<name>] table is validated on its own.
+        let mut config = decision_config();
+        config.virtual_models.insert("docs".to_string(), Vec::new());
+        config
+            .policies
+            .insert("docs".to_string(), PolicyConfig::Decision);
+        let mut criteria = serde_json::Map::new();
+        criteria.insert(
+            "prose".to_string(),
+            serde_json::Value::String("writing".to_string()),
+        );
+        // Broken: fallback "code" is not one of the outcomes.
+        config.decision.insert(
+            "docs".to_string(),
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: "code".to_string(),
+                outcomes: HashMap::from([("prose".to_string(), "vm".to_string())]),
+                question: DecisionQuestion {
+                    instructions: "Prose or code?".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                min_probability: HashMap::new(),
+            },
+        );
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("docs"),
+            "the second table's error must name it; got: {}",
+            err
+        );
+        // Fixing the second table makes the whole config valid.
+        let docs = config.decision.get_mut("docs").unwrap();
+        docs.fallback = "prose".to_string();
+        config.validate().unwrap();
+    }
+
+    #[test]
     fn test_decision_validation_accepts_default_model_alias_to_decision() {
         let mut config = decision_config();
         config.server.default_model = Some("auto".to_string());
