@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.39] - 2026-12-09
+
 ### Added
 - **`decision` routing policy**: a virtual model whose policy is `decision`
   classifies each new user turn with a decision model served through the
