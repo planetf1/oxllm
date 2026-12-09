@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Half-open probe permits are released when a request is dropped**: a
+  client that disconnected mid-request could leave a provider's circuit
+  stuck half-open, so it was silently skipped by every later request while
+  `/v1/models` still listed it as healthy, until the proxy restarted. The
+  probe permits claimed during selection are now held by an RAII guard that
+  releases whatever it still holds if the request future goes away.
+
 ### Added
 - **`decision` routing policy**: a virtual model whose policy is `decision`
   classifies each new user turn with a decision model served through the
