@@ -612,14 +612,18 @@ Behaviour, and what to know before relying on it:
   their timeout, so a hung judge stalls every new turn for that long (oxllm
   warns at load). A judge that answers just after `timeout_ms` keeps its
   circuit closed and degrades every turn; watch the judge latency metrics.
-- **Every outcome pool must speak the client's wire format.** oxllm does not
-  translate between OpenAI and Anthropic formats, so a client on
-  `/v1/chat/completions` can only reach outcomes whose pools hold `api =
-  "openai"` providers, and a `/v1/messages` client only `api = "anthropic"`
-  ones. A decision that lands on a pool with no matching provider returns a
-  400 for that request. Mixed-format tiers (say an OpenAI-format small model
-  and an Anthropic-format large one) need each client to use a router whose
-  outcomes all match its format.
+- **Every outcome pool should speak the client's wire format.** oxllm does
+  not translate between OpenAI and Anthropic formats, so a client on
+  `/v1/chat/completions` can only be served by outcomes whose pools hold
+  `api = "openai"` providers, and a `/v1/messages` client only `api =
+  "anthropic"` ones. A decision that lands on a pool with no matching
+  provider degrades to the fallback outcome for that request (reason
+  `outcome_unavailable` in the request log), warns at load time, and lists
+  the gap as `outcome_gaps` on the route in `/status`. The request only
+  fails, with a 400 naming both outcomes and the format, when the fallback
+  also lacks the format. Prefer one format per router: mixed-format tiers
+  work, but every degraded request is served by the fallback tier, not the
+  one the judge chose.
 - **One question per router.** The judge answers a single choice question, so
   combined axes (difficulty plus "is this documentation?") must be one flat
   question, or chained routers (one extra judge call per level). A chained

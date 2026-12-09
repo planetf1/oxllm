@@ -409,7 +409,11 @@ choose(probs, cfg, incumbent: Option<&Incumbent>) -> Choice { outcome, raw_outco
   SIGHUP (`main.rs:706-716, 775-815`). `DecisionMemory` is carried the same way,
   so a reload does not force every live session to re-classify and pay a
   cache switch. Entries whose outcome no longer exists in the new config are
-  ignored on lookup.
+  ignored on lookup. `DecisionRuntime` itself is rebuilt from config on every
+  reload, so its in-process counters and the consecutive-failure count reset
+  (a dead judge loses its `/status` problem until five more failures), and
+  the judge semaphore is fresh, so in-flight judges can briefly reach twice
+  the cap across a reload. The OTel counters are unaffected.
 
 ## Failure modes
 
