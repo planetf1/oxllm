@@ -544,8 +544,14 @@ A decision virtual model classifies each new user turn with a decision model
 (served through `/v1/systemone`) and routes the request to the virtual model
 mapped to the winning outcome. Clients with no router of their own can then
 send `model = "auto"` and get a pool chosen per request. Each outcome is an
-ordinary virtual model, so it keeps its own policy and failover. Full design
-and failure modes: [docs/decision-routing.md](docs/decision-routing.md).
+ordinary virtual model, so it keeps its own policy and failover. Outcome
+pools that mix wire formats are handled: an outcome with no provider for the
+requesting client's format degrades to the fallback outcome (reason
+`outcome_unavailable` in the request log), the gap is warned about at load
+time and shown in `/status`, and any number of named decision routers can
+coexist (`auto`, `docs`, ...), each with its own question and outcome chains.
+Full design and failure modes:
+[docs/decision-routing.md](docs/decision-routing.md).
 
 ```toml
 [policies]

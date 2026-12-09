@@ -332,6 +332,9 @@ impl Config {
         // 1b. Decision tables first: their errors are more actionable than
         // the generic "no targets" the empty decision entry would hit.
         self.check_decision_config()?;
+        for warning in self.decision_coverage_warnings() {
+            tracing::warn!("{warning}");
+        }
 
         // 2. Validate that virtual models target existing, enabled providers
         for (vm_name, targets) in &self.virtual_models {
@@ -735,6 +738,49 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Per-format coverage of every outcome pool of every decision model:
+    /// one warning string per (decision, outcome, api) with no enabled
+    /// provider. Pure, so it is unit-testable; `validate` logs each entry
+    /// as a load-time warning. Not an error: a router may legitimately
+    /// serve only one client format (the request path degrades to the
+    /// fallback outcome with reason `outcome_unavailable`).
+    pub fn decision_coverage_warnings(&self) -> Vec<String> {
+        let flattened = match self.flatten_virtual_models() {
+            Ok(f) => f,
+            Err(_) => return Vec::new(), // reported by the reference check
+        };
+        let mut warnings = Vec::new();
+        let mut names: Vec<&String> = self.decision.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            let cfg = &self.decision[name];
+            let mut outcomes: Vec<(&String, &String)> = cfg.outcomes.iter().collect();
+            outcomes.sort_unstable();
+            for (outcome, vm) in outcomes {
+                let leaves = flattened.get(vm).cloned().unwrap_or_default();
+                for api in [ApiFormat::Openai, ApiFormat::Anthropic] {
+                    let covered = leaves.iter().any(|leaf| {
+                        self.providers
+                            .iter()
+                            .any(|p| p.name == leaf.provider && p.enabled && p.api == api)
+                    });
+                    if !covered {
+                        warnings.push(format!(
+                            "decision '{}' outcome '{}' (virtual model '{}') has no \
+                             enabled provider with api = \"{}\"; requests on that format \
+                             degrade to the fallback outcome",
+                            name,
+                            outcome,
+                            vm,
+                            api.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+        warnings
     }
 
     /// Decision chains (`auto -> complex -> …` through outcome targets):
@@ -1975,6 +2021,122 @@ margin = 0.3
             .tie_break
             .push("easy".to_string());
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_decision_coverage_warnings_name_missing_formats() {
+        // Mixed-format pools: the pure warning list names the decision,
+        // the outcome and the missing format, and stays a warning (the
+        // config validates).
+        let mut config = minimal_config();
+        config.providers.push(ProviderConfig {
+            name: "anth".to_string(),
+            enabled: true,
+            base_url: "http://127.0.0.1:9/v1/".to_string(),
+            api_key: "k".to_string(),
+            models: vec!["am".to_string()],
+            api: ApiFormat::Anthropic,
+            ..minimal_config().providers[0].clone()
+        });
+        config.virtual_models.insert(
+            "judge".to_string(),
+            vec![VirtualModelTarget {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        config.virtual_models.insert(
+            "vm-easy".to_string(),
+            vec![VirtualModelTarget {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        config.virtual_models.insert(
+            "vm-complex".to_string(),
+            vec![VirtualModelTarget {
+                provider: "anth".to_string(),
+                model: "am".to_string(),
+                priority: None,
+                weight: None,
+                virtual_ref: None,
+            }],
+        );
+        config.virtual_models.insert(
+            "vm-standard".to_string(),
+            vec![
+                VirtualModelTarget {
+                    provider: "p".to_string(),
+                    model: "m".to_string(),
+                    priority: None,
+                    weight: None,
+                    virtual_ref: None,
+                },
+                VirtualModelTarget {
+                    provider: "anth".to_string(),
+                    model: "am".to_string(),
+                    priority: None,
+                    weight: None,
+                    virtual_ref: None,
+                },
+            ],
+        );
+        config.virtual_models.insert("auto".to_string(), Vec::new());
+        config
+            .policies
+            .insert("auto".to_string(), PolicyConfig::Decision);
+        let mut criteria = serde_json::Map::new();
+        for k in ["easy", "standard", "complex"] {
+            criteria.insert(k.to_string(), serde_json::Value::String("d".to_string()));
+        }
+        config.decision.insert(
+            "auto".to_string(),
+            DecisionConfig {
+                judge: "judge".to_string(),
+                fallback: "standard".to_string(),
+                outcomes: HashMap::from([
+                    ("easy".to_string(), "vm-easy".to_string()),
+                    ("standard".to_string(), "vm-standard".to_string()),
+                    ("complex".to_string(), "vm-complex".to_string()),
+                ]),
+                question: DecisionQuestion {
+                    instructions: "Classify.".to_string(),
+                    criteria,
+                },
+                timeout_ms: 1500,
+                max_chars: 8000,
+                context_tags: default_decision_context_tags(),
+                tie_break: Vec::new(),
+                hysteresis_margin: 0.2,
+                min_probability: HashMap::new(),
+            },
+        );
+        // Still a valid config: single-format routers are legitimate.
+        config.validate().unwrap();
+        let warnings = config.decision_coverage_warnings();
+        let joined = warnings.join("\n");
+        assert!(
+            joined.contains("outcome 'complex'") && joined.contains("api = \"openai\""),
+            "warnings: {joined}"
+        );
+        assert!(
+            joined.contains("outcome 'easy'") && joined.contains("api = \"anthropic\""),
+            "warnings: {joined}"
+        );
+        assert!(
+            !joined.contains("outcome 'standard'"),
+            "the both-format fallback must not warn: {joined}"
+        );
+        assert!(
+            !joined.contains("judge"),
+            "the judge pool check is separate: {joined}"
+        );
     }
 
     #[test]

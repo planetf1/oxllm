@@ -420,10 +420,18 @@ the fallback chain, exhausted), but never *because of the judge*.
 - **No input / unsupported endpoint:** `no_input`, `unsupported_endpoint`.
 - **Client disconnect during the judge:** the spawned judge task completes; the
   user request is gone; nothing leaks.
-- **Outcome chain exhausted or wrong wire format** (an Anthropic-only chain
-  hit through `/v1/chat/completions`): that chain's existing 502/400. Load-time
-  warning (not error) when an outcome chain has no provider for one of the two
-  supported formats. No spill to `fallback` in v1 (open question 2).
+- **Wrong wire format** (an OpenAI client whose decision selects an
+  Anthropic-only outcome chain, or the mirror): the request degrades to the
+  fallback outcome with reason `outcome_unavailable`, visible in the record,
+  `oxllm tail` and the counters; the session incumbent is kept, because the
+  tier is right and only this endpoint cannot serve it. When the fallback
+  also lacks the format, the request fails with a 400 naming both outcomes
+  and the format, and leaves a record. Load time warns (never rejects: a
+  router may legitimately serve one client format), and `/status` shows the
+  gaps on the decision route as `outcome_gaps` (e.g. `complex: no anthropic
+  provider`).
+- **Outcome chain exhausted** (every provider in the chosen chain down):
+  that chain's existing 502. No spill to `fallback` in v1 (open question 2).
 - **Latency tax:** a judged new turn waits up to `timeout_ms` before the real
   call starts; for streaming this lands in time-to-first-token. Warm judges
   answer in roughly 100–200 ms; a cold model load (1–2 s) can exceed the

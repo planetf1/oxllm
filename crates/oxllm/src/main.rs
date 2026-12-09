@@ -10499,4 +10499,412 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             assert_eq!(route["policy"], "decision");
         }
     }
+
+    /// Mixed-format outcome pools: an OpenAI client whose decision selects
+    /// an Anthropic-only pool (and the mirror) degrades to the fallback
+    /// outcome with reason `outcome_unavailable` and a visible record;
+    /// when the fallback also lacks the format, the request fails with a
+    /// message naming both outcomes; /status shows the gaps; non-decision
+    /// pools keep the plain 400.
+    #[tokio::test]
+    async fn test_decision_mixed_format_outcomes() {
+        let openai_chat = |content: &str| {
+            format!(
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"{}"}}}}],"usage":{{"prompt_tokens":1,"completion_tokens":1}}}}"#,
+                content
+            )
+        };
+        let anthropic_msg = |content: &str| {
+            format!(
+                r#"{{"id":"msg_1","type":"message","role":"assistant","content":[{{"type":"text","text":"{}"}}]}}"#,
+                content
+            )
+        };
+        // The named choice wins its argmax; the other keys ride along so
+        // both decision models' outcome sets find a configured key.
+        let judge_answer = |choice: &str| {
+            let p = |name: &str| {
+                if name == choice {
+                    0.9
+                } else {
+                    0.05
+                }
+            };
+            format!(
+                r#"{{"answers":{{"tier":{{"type":"choice","choice":"{}","probabilities":{{"complex":{},"easy":{},"prose":{},"standard":{},"code":{}}}}}}},"usage":{{"input_tokens":10,"output_tokens":0}}}}"#,
+                choice,
+                p("complex"),
+                p("easy"),
+                p("prose"),
+                p("standard"),
+                p("code")
+            )
+        };
+        // Judge for auto: complex, complex, easy (three chat/messages turns).
+        let judge_auto_addr = spawn_recording_upstream(
+            vec![
+                http_response(&judge_answer("complex")),
+                http_response(&judge_answer("complex")),
+                http_response(&judge_answer("easy")),
+            ],
+            Default::default(),
+        )
+        .await;
+        // Judge for docs: prose.
+        let judge_docs_addr = spawn_recording_upstream(
+            vec![http_response(&judge_answer("prose"))],
+            Default::default(),
+        )
+        .await;
+        let easy_addr = spawn_recording_upstream(
+            vec![http_response(&openai_chat("from-easy")); 4],
+            Default::default(),
+        )
+        .await;
+        let complex_addr = spawn_recording_upstream(
+            vec![http_response(&anthropic_msg("from-complex")); 4],
+            Default::default(),
+        )
+        .await;
+        let standard_addr = spawn_recording_upstream(
+            vec![
+                http_response(&openai_chat("from-standard")),
+                http_response(&anthropic_msg("from-standard")),
+                http_response(&openai_chat("from-standard")),
+                http_response(&anthropic_msg("from-standard")),
+            ],
+            Default::default(),
+        )
+        .await;
+
+        let mk = |name: &str, addr: SocketAddr, model: &str, api: ApiFormat| ProviderState {
+            name: name.to_string(),
+            base_url: Url::parse(&format!("http://{}/v1/", addr)).unwrap(),
+            api_key: "k".to_string(),
+            models: vec![model.to_string()],
+            upstream_timeout_secs: None,
+            cost_per_mtok: None,
+            api,
+            tuning: Default::default(),
+            circuit: Arc::new(RwLock::new(CircuitState::Closed)),
+            consecutive_failures: Arc::new(RwLock::new(0)),
+            rate_limited_until: Arc::new(RwLock::new(None)),
+            last_attempt_time: Arc::new(RwLock::new(None)),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+            manual_disabled: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            successes: AtomicU64::new(0),
+            tokens_input: AtomicU64::new(0),
+            tokens_output: AtomicU64::new(0),
+            model_stats: Arc::new(ModelStats::default()),
+            model_health: Default::default(),
+        };
+        let target = |provider: &str, model: &str| VirtualModelTarget {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            priority: None,
+            weight: None,
+            virtual_ref: None,
+        };
+        let mut criteria = serde_json::Map::new();
+        for (k, v) in [("easy", "a"), ("standard", "b"), ("complex", "c")] {
+            criteria.insert(k.to_string(), serde_json::json!(v));
+        }
+        let auto_cfg = oxllm_core::config::DecisionConfig {
+            judge: "judge-auto".to_string(),
+            fallback: "standard".to_string(),
+            outcomes: std::collections::HashMap::from([
+                ("easy".to_string(), "vm-easy".to_string()),
+                ("standard".to_string(), "vm-standard".to_string()),
+                ("complex".to_string(), "vm-complex".to_string()),
+            ]),
+            question: oxllm_core::config::DecisionQuestion {
+                instructions: "Classify difficulty.".to_string(),
+                criteria,
+            },
+            timeout_ms: 1500,
+            max_chars: 8000,
+            context_tags: Vec::new(),
+            tie_break: Vec::new(),
+            hysteresis_margin: 0.0,
+            min_probability: std::collections::HashMap::new(),
+        };
+        let mut docs_criteria = serde_json::Map::new();
+        docs_criteria.insert("prose".to_string(), serde_json::json!("writing"));
+        docs_criteria.insert("code".to_string(), serde_json::json!("coding"));
+        let docs_cfg = oxllm_core::config::DecisionConfig {
+            judge: "judge-docs".to_string(),
+            // Both docs outcomes are OpenAI-only: an Anthropic client fails.
+            fallback: "code".to_string(),
+            outcomes: std::collections::HashMap::from([
+                ("prose".to_string(), "vm-easy".to_string()),
+                ("code".to_string(), "vm-easy".to_string()),
+            ]),
+            question: oxllm_core::config::DecisionQuestion {
+                instructions: "Prose or code?".to_string(),
+                criteria: docs_criteria,
+            },
+            timeout_ms: 1500,
+            max_chars: 8000,
+            context_tags: Vec::new(),
+            tie_break: Vec::new(),
+            hysteresis_margin: 0.0,
+            min_probability: std::collections::HashMap::new(),
+        };
+        let mut vms = std::collections::HashMap::new();
+        vms.insert("judge-auto".to_string(), vec![target("judge-p", "jm")]);
+        vms.insert("judge-docs".to_string(), vec![target("judge-docs-p", "jm")]);
+        vms.insert("vm-easy".to_string(), vec![target("easy-p", "em")]);
+        vms.insert("vm-complex".to_string(), vec![target("complex-p", "cm")]);
+        vms.insert(
+            "vm-standard".to_string(),
+            vec![target("std-openai-p", "sm"), target("std-anth-p", "sm")],
+        );
+        vms.insert("auto".to_string(), Vec::new());
+        vms.insert("docs".to_string(), Vec::new());
+        let mut policies = std::collections::HashMap::new();
+        policies.insert("auto".to_string(), RoutingPolicy::Decision);
+        policies.insert("docs".to_string(), RoutingPolicy::Decision);
+        let mut decisions = std::collections::HashMap::new();
+        decisions.insert(
+            "auto".to_string(),
+            Arc::new(DecisionRuntime::from_config("auto", &auto_cfg)),
+        );
+        decisions.insert(
+            "docs".to_string(),
+            Arc::new(DecisionRuntime::from_config("docs", &docs_cfg)),
+        );
+        let app_state = Arc::new(AppState {
+            providers: vec![
+                mk("judge-p", judge_auto_addr, "jm", ApiFormat::Openai),
+                mk("judge-docs-p", judge_docs_addr, "jm", ApiFormat::Openai),
+                mk("easy-p", easy_addr, "em", ApiFormat::Openai),
+                mk("complex-p", complex_addr, "cm", ApiFormat::Anthropic),
+                mk("std-openai-p", standard_addr, "sm", ApiFormat::Openai),
+                mk("std-anth-p", standard_addr, "sm", ApiFormat::Anthropic),
+            ],
+            virtual_models: vms,
+            aliases: Default::default(),
+            default_model: None,
+            circuit: CircuitConfig::default(),
+            route_stats: Arc::new(ModelStats::default()),
+            policies,
+            routing_calls: AtomicU64::new(0),
+            api_keys: Vec::new(),
+            session_affinity: Arc::new(SessionAffinity::new(
+                std::time::Duration::from_secs(900),
+                1024,
+            )),
+            session_affinity_header: oxllm_core::state::DEFAULT_SESSION_HEADER.to_string(),
+            response_affinity: Default::default(),
+            decisions,
+            decision_memory: Default::default(),
+            server: test_server_config(),
+            reload_health: Default::default(),
+            request_log: Default::default(),
+            http_client: reqwest::Client::builder().build().unwrap(),
+            upstream_timeout_secs: 2,
+        });
+
+        let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
+        let (ttx, _trx) = tokio::sync::mpsc::channel(1024);
+        let rs = ReloadableState {
+            app_state: wr,
+            telemetry: TelemetryClient::new(ttx),
+            start_time: Instant::now(),
+            reloader: Reloader {
+                sender: _ws,
+                config_path: PathBuf::from("."),
+            },
+        };
+        let router = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(routes::create_chat_completions),
+            )
+            .route("/v1/messages", axum::routing::post(routes::create_messages))
+            .route("/status", axum::routing::get(routes::get_status))
+            .layer(middleware::from_fn(add_request_id))
+            .with_state(rs);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let chat_body = |model: &str| {
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "a request"}]
+            })
+            .to_string()
+        };
+        let messages_body = |model: &str| {
+            serde_json::json!({
+                "model": model,
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "a request"}]
+            })
+            .to_string()
+        };
+
+        // 1. OpenAI chat client, decision selects the Anthropic-only
+        //    complex pool: degrade to the fallback with the new reason.
+        let res = client
+            .post(format!("http://{}/v1/chat/completions", proxy_addr))
+            .header("x-session-id", "s1")
+            .header("content-type", "application/json")
+            .body(chat_body("auto"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let records = app_state.request_log.recent(10);
+        let rec = records
+            .iter()
+            .find(|r| r.endpoint == "chat")
+            .expect("a chat record");
+        assert_eq!(rec.route, "vm-standard", "served by the fallback chain");
+        let decision = rec.decision.as_ref().unwrap();
+        assert_eq!(decision.reason, "outcome_unavailable");
+        assert_eq!(decision.outcome, "standard");
+        assert_eq!(decision.raw_outcome.as_deref(), Some("complex"));
+
+        // 2. Anthropic messages client, same complex outcome: covered, the
+        //    complex chain serves it.
+        let res = client
+            .post(format!("http://{}/v1/messages", proxy_addr))
+            .header("x-session-id", "s2")
+            .header("content-type", "application/json")
+            .body(messages_body("auto"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let text = res.text().await.unwrap();
+        assert!(text.contains("from-complex"), "{text}");
+        let records = app_state.request_log.recent(10);
+        let rec = records
+            .iter()
+            .find(|r| r.endpoint == "messages" && r.decision.is_some())
+            .expect("a messages record");
+        assert_eq!(rec.route, "vm-complex");
+        assert_eq!(rec.decision.as_ref().unwrap().reason, "judged");
+
+        // 3. Anthropic messages client, easy outcome (OpenAI-only): degrade
+        //    to the fallback for this request.
+        let res = client
+            .post(format!("http://{}/v1/messages", proxy_addr))
+            .header("x-session-id", "s3")
+            .header("content-type", "application/json")
+            .body(messages_body("auto"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let records = app_state.request_log.recent(10);
+        let rec = records
+            .iter()
+            .find(|r| {
+                r.endpoint == "messages"
+                    && r.decision
+                        .as_ref()
+                        .is_some_and(|d| d.reason == "outcome_unavailable")
+            })
+            .expect("an outcome_unavailable messages record");
+        assert_eq!(rec.route, "vm-standard");
+        assert_eq!(
+            rec.decision.as_ref().unwrap().raw_outcome.as_deref(),
+            Some("easy")
+        );
+
+        // 4. Fallback also uncovered: docs through /v1/messages fails with
+        //    both outcomes and the format named, and leaves a record.
+        let res = client
+            .post(format!("http://{}/v1/messages", proxy_addr))
+            .header("content-type", "application/json")
+            .body(messages_body("docs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+        let body: Value = res.json().await.unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("docs"), "{message}");
+        assert!(message.contains("prose"), "{message}");
+        assert!(message.contains("code"), "{message}");
+        assert!(message.contains("anthropic"), "{message}");
+        let records = app_state.request_log.recent(10);
+        assert!(
+            records.iter().any(|r| r.status == 400
+                && r.decision.is_some()
+                && r.error.as_deref().is_some_and(|e| e.contains("prose"))),
+            "the failed decision must leave a record"
+        );
+
+        // 5. Non-decision pools keep the plain 400.
+        let res = client
+            .post(format!("http://{}/v1/messages", proxy_addr))
+            .header("content-type", "application/json")
+            .body(messages_body("vm-easy"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+        let body: Value = res.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no provider configured"),
+            "non-decision pools keep the existing 400"
+        );
+
+        // 6. /status shows the coverage gaps on the decision routes.
+        let status: Value = client
+            .get(format!("http://{}/status", proxy_addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let auto_route = status["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["route"] == "auto")
+            .unwrap();
+        let gaps: Vec<&str> = auto_route["outcome_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g.as_str().unwrap())
+            .collect();
+        assert!(
+            gaps.contains(&"complex: no openai provider"),
+            "gaps: {:?}",
+            gaps
+        );
+        assert!(
+            gaps.contains(&"easy: no anthropic provider"),
+            "gaps: {:?}",
+            gaps
+        );
+        let docs_route = status["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["route"] == "docs")
+            .unwrap();
+        assert!(
+            docs_route["outcome_gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g.as_str().unwrap().contains("no anthropic provider")),
+            "docs gaps must show the anthropic hole"
+        );
+    }
 }

@@ -231,6 +231,11 @@ pub async fn get_status(
         ttft_p50_ms: Option<u64>,
         ttft_p95_ms: Option<u64>,
         cached_tokens: u64,
+        /// Decision routes only: outcomes whose chain cannot serve one of
+        /// the endpoint formats, e.g. `complex: no anthropic provider`.
+        /// Skipped when empty, so non-decision routes are unchanged.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        outcome_gaps: Vec<String>,
     }
 
     /// One thing that needs attention, for the summary view and scripts.
@@ -459,6 +464,10 @@ pub async fn get_status(
                 ttft_p50_ms: snap.ttft_p50_ms,
                 ttft_p95_ms: snap.ttft_p95_ms,
                 cached_tokens: snap.cached_tokens,
+                outcome_gaps: match app_state.decisions.get(&route_name) {
+                    Some(runtime) => app_state.decision_outcome_gaps(runtime),
+                    None => Vec::new(),
+                },
                 route: route_name,
             }
         })
@@ -743,6 +752,19 @@ async fn call_judge(
     Ok((answer, started.elapsed().as_millis() as u64))
 }
 
+/// What one decision-routing pass produced: a target virtual model, or a
+/// terminal failure with a client-facing message.
+enum DecisionRouting {
+    Route {
+        target: String,
+        record: DecisionRecord,
+    },
+    Fail {
+        message: String,
+        record: DecisionRecord,
+    },
+}
+
 /// One decision hop's outcome: what was chosen, why, and what the judge
 /// said, for storage and the request record.
 struct DecisionOutcome {
@@ -825,7 +847,7 @@ async fn decide(
     spec: &EndpointSpec,
     headers: &HeaderMap,
     payload: &Value,
-) -> (String, DecisionRecord) {
+) -> DecisionRouting {
     let app_state = ctx.app_state;
     let runtime = ctx.runtime;
     let telemetry = ctx.telemetry;
@@ -901,6 +923,107 @@ async fn decide(
         }
     };
 
+    // Per-format coverage: an outcome chain with no provider for the
+    // request's endpoint format (an OpenAI client whose decision selects an
+    // Anthropic-only pool, or the mirror) degrades to the fallback outcome
+    // for this request, with its own reason so the skip is visible in the
+    // record, tail and counters. The session incumbent is NOT overwritten:
+    // the tier is still right, only this endpoint cannot serve it.
+    let mut result = result;
+    let mut target = runtime
+        .outcomes
+        .get(&result.outcome)
+        .or_else(|| runtime.outcomes.get(&runtime.fallback_outcome))
+        .cloned()
+        .unwrap_or_else(|| runtime.name.clone());
+    if app_state
+        .resolve_candidates_for(&target, Some(spec.api))
+        .is_empty()
+    {
+        let fallback_target = runtime
+            .outcomes
+            .get(&runtime.fallback_outcome)
+            .cloned()
+            .unwrap_or_else(|| runtime.name.clone());
+        let fallback_covered = !app_state
+            .resolve_candidates_for(&fallback_target, Some(spec.api))
+            .is_empty();
+        if !fallback_covered {
+            // Neither the chosen outcome nor the fallback can serve this
+            // endpoint format: fail with a message naming both.
+            runtime.record_reason(result.reason);
+            runtime.record_outcome(&result.outcome);
+            let record = DecisionRecord {
+                name: runtime.name.clone(),
+                outcome: result.outcome.clone(),
+                raw_outcome: result.raw_outcome.clone(),
+                reason: result.reason.as_str(),
+                probability: result.probability,
+                judge_ms: result.judge_ms,
+            };
+            let message = format!(
+                "Decision '{}' routed to '{}', whose chain has no provider \
+                 with api = \"{}\", and its fallback '{}' has none either",
+                runtime.name,
+                result.outcome,
+                spec.api.as_str(),
+                runtime.fallback_outcome
+            );
+            let (trace_id, parent_span_id) = extract_traceparent(headers);
+            telemetry.emit(TelemetryEvent::RecordDecision {
+                name: runtime.name.clone(),
+                outcome: result.outcome.clone(),
+                reason: result.reason.as_str().to_string(),
+                judge_duration: result.judge_ms.map(std::time::Duration::from_millis),
+                request_id: request_id.to_string(),
+                trace_id,
+                parent_span_id,
+            });
+            return DecisionRouting::Fail { message, record };
+        }
+        let skipped = result.outcome.clone();
+        result = DecisionOutcome {
+            outcome: runtime.fallback_outcome.clone(),
+            raw_outcome: Some(skipped),
+            reason: DecisionReason::OutcomeUnavailable,
+            probability: None,
+            probabilities: None,
+            judge_ms: result.judge_ms,
+        };
+        target = fallback_target;
+        runtime.record_reason(DecisionReason::OutcomeUnavailable);
+        runtime.record_outcome(&result.outcome);
+        let record = DecisionRecord {
+            name: runtime.name.clone(),
+            outcome: result.outcome.clone(),
+            raw_outcome: result.raw_outcome.clone(),
+            reason: result.reason.as_str(),
+            probability: result.probability,
+            judge_ms: result.judge_ms,
+        };
+        // Deliberately no decision_memory.put: the incumbent stays; the
+        // skip is endpoint-specific, not a change of tier.
+        let (trace_id, parent_span_id) = extract_traceparent(headers);
+        telemetry.emit(TelemetryEvent::RecordDecision {
+            name: runtime.name.clone(),
+            outcome: result.outcome.clone(),
+            reason: result.reason.as_str().to_string(),
+            judge_duration: result.judge_ms.map(std::time::Duration::from_millis),
+            request_id: request_id.to_string(),
+            trace_id,
+            parent_span_id,
+        });
+        debug!(
+            request_id = %request_id,
+            "decision '{}' outcome '{}' has no {} provider; serving '{}' for this request",
+            runtime.name,
+            record.raw_outcome.clone().unwrap_or_default(),
+            spec.api.as_str(),
+            result.outcome
+        );
+        return DecisionRouting::Route { target, record };
+    }
+
     runtime.record_reason(result.reason);
     runtime.record_outcome(&result.outcome);
 
@@ -940,12 +1063,6 @@ async fn decide(
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_f64())).collect::<Vec<_>>())
     );
 
-    let target = runtime
-        .outcomes
-        .get(&result.outcome)
-        .or_else(|| runtime.outcomes.get(&runtime.fallback_outcome))
-        .cloned()
-        .unwrap_or_else(|| runtime.name.clone());
     let record = DecisionRecord {
         name: runtime.name.clone(),
         outcome: result.outcome,
@@ -954,7 +1071,7 @@ async fn decide(
         probability: result.probability,
         judge_ms: result.judge_ms,
     };
-    (target, record)
+    DecisionRouting::Route { target, record }
 }
 
 /// Applies sticky affinity (when a session key is present and its pin is
@@ -1268,11 +1385,41 @@ async fn proxy_request(
             telemetry: &telemetry,
             request_id: &request_id,
         };
-        let (target, record) = decide(&ctx, spec, &headers, &payload).await;
-        if decision_record.is_none() {
-            decision_record = Some(record);
+        match decide(&ctx, spec, &headers, &payload).await {
+            DecisionRouting::Route { target, record } => {
+                if decision_record.is_none() {
+                    decision_record = Some(record);
+                }
+                route_name = target;
+            },
+            DecisionRouting::Fail { message, record } => {
+                // Neither the chosen outcome nor the fallback can serve
+                // this endpoint format. The pre-routing 400 path writes no
+                // record of its own, so log one here to keep the decision
+                // visible in the ring and tail.
+                app_state.request_log.record(RequestRecord {
+                    ts_ms: unix_millis(),
+                    endpoint: spec.operation.to_string(),
+                    route: String::new(),
+                    model: String::new(),
+                    provider: String::new(),
+                    status: StatusCode::BAD_REQUEST.as_u16(),
+                    attempts: 0,
+                    latency_ms: 0,
+                    ttft_ms: None,
+                    streamed: false,
+                    error: Some(message.clone()),
+                    request_id: request_id.clone(),
+                    decision: Some(record),
+                });
+                return error_response(
+                    spec.api,
+                    &message,
+                    "invalid_request_error",
+                    StatusCode::BAD_REQUEST,
+                );
+            },
         }
-        route_name = target;
         decision_hops += 1;
     }
     // Providers speaking another wire format are skipped, not errored on.

@@ -826,6 +826,10 @@ pub enum DecisionReason {
     NoInput,
     UnsupportedEndpoint,
     DepthCap,
+    /// The chosen (or sticky) outcome's chain has no provider for the
+    /// request's endpoint format; the request degrades to the fallback
+    /// outcome for this endpoint only.
+    OutcomeUnavailable,
 }
 
 impl DecisionReason {
@@ -844,6 +848,7 @@ impl DecisionReason {
             DecisionReason::NoInput => "no_input",
             DecisionReason::UnsupportedEndpoint => "unsupported_endpoint",
             DecisionReason::DepthCap => "depth_cap",
+            DecisionReason::OutcomeUnavailable => "outcome_unavailable",
         }
     }
 
@@ -965,6 +970,7 @@ impl DecisionRuntime {
             DecisionReason::NoInput,
             DecisionReason::UnsupportedEndpoint,
             DecisionReason::DepthCap,
+            DecisionReason::OutcomeUnavailable,
         ];
         DecisionRuntime {
             name: name.to_string(),
@@ -1157,6 +1163,25 @@ pub struct RouteCandidate<'a> {
 
 impl AppState {
     /// Virtual model names known from configuration, sorted for stable output.
+    /// Outcome chains of one decision model that cannot serve each endpoint
+    /// format, for /status. Computed from live provider state (enabled,
+    /// api), so it reflects manual disables and config changes after
+    /// reload, not just what load-time validation saw.
+    pub fn decision_outcome_gaps(&self, runtime: &DecisionRuntime) -> Vec<String> {
+        let mut gaps = Vec::new();
+        for (outcome, vm) in &runtime.outcomes {
+            for api in [
+                crate::config::ApiFormat::Openai,
+                crate::config::ApiFormat::Anthropic,
+            ] {
+                if self.resolve_candidates_for(vm, Some(api)).is_empty() {
+                    gaps.push(format!("{}: no {} provider", outcome, api.as_str()));
+                }
+            }
+        }
+        gaps
+    }
+
     pub fn route_stats_keys(&self) -> Vec<String> {
         let mut names: Vec<String> = self.virtual_models.keys().cloned().collect();
         names.sort();
