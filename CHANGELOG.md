@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The audit gate passes again**: `cargo audit --deny warnings` had been
+  failing on every push since before 0.1.38 — `serde_json` carried
+  RUSTSEC-2026-0659 (deserialising a `bool` map key can produce a non-UTF-8
+  error message) and `serde` 1.0.229 was yanked upstream, pinned there by
+  `serde_path_to_error`. `serde_json` moves to the patched 1.0.157 and
+  `serde` to the newest non-yanked 1.0.228. Lockfile only.
+- **The strip-linearity test no longer flakes on CI**: it timed a single
+  sample per input size, so a preemption on a shared runner failed the ratio
+  assertion whether or not the code was linear. It now takes the best of five
+  samples and only applies the ratio above a timer-resolution floor.
+
 ## [0.1.39] - 2026-12-09
 
 ### Added
