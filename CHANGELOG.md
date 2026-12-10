@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-10
+
 ### Fixed
 - **The audit gate passes again**: `cargo audit --deny warnings` had been
   failing on every push since before 0.1.38 — `serde_json` carried
