@@ -70,61 +70,97 @@ failover, and session affinity regardless of which family it belongs to.
 
 ### 📨 Header Forwarding
 
-oxllm strips auth headers and rewrites `model`, then forwards the following
-client headers upstream on **every route**:
+Every upstream request is built the same way, so you can predict what a
+provider receives. Headers are added in this order, and a later step replaces
+an earlier header of the same name:
 
-| Header(s) | Forwarded | Notes |
-|---|---|---|
-| `traceparent` | ✓ both paths | W3C trace context — links upstream spans to the caller's trace |
-| `tracestate` | ✓ both paths | W3C vendor trace state |
-| `accept` | ✓ both paths | Tells the upstream whether the client expects SSE or JSON |
-| `x-*` (default) | ✓ both paths | Client tracing, debugging, and SDK correlation headers, except the ones oxllm owns (below). Narrow or widen it per provider with `forward_client_headers` |
-| `anthropic-version` | ✓ Anthropic path | Forwarded from client; defaults to `2023-06-01` if absent |
-| `anthropic-*` (all others) | ✓ Anthropic path | Covers `anthropic-beta`, extended thinking, prompt caching, and any future beta headers without code changes |
+1. **The provider's key.** `Authorization: Bearer <api_key>` for `api = "openai"`
+   (or the raw key in `auth_header`), and `x-api-key` plus `anthropic-version`
+   for `api = "anthropic"`. The client's own `authorization` and `x-api-key`
+   are never passed on.
+2. **Protocol headers**, when the client sent them: `traceparent`, `tracestate`
+   and `accept`. On the Anthropic path also the client's `anthropic-version`
+   (default `2023-06-01`) and every other `anthropic-*` header, which keeps
+   `anthropic-beta`, prompt caching and extended thinking working.
+3. **Client headers this provider allows**: by default every `x-*` header
+   except the ones oxllm owns, or exactly the `forward_client_headers` list.
+4. **The provider's own `headers`**, last, so they win.
 
-Headers **never** forwarded from a client: `authorization` and `x-api-key`
-(replaced with per-provider credentials), `x-oxllm-*` (routing hints),
-`x-forwarded-*` and `x-real-ip` (the client's network path, not the vendor's),
-and `content-length`, `host` and the other framing headers (the HTTP client
-recomputes them). `forward_client_headers` cannot name any of these.
+Steps 1 and 2 are not affected by `forward_client_headers`. A failover target
+repeats the whole sequence with *its* configuration, so each provider gets its
+own `headers`, and a client header reaches a target only if that target allows
+it.
+
+**Never forwarded from a client**, whatever the configuration: `authorization`
+and `proxy-authorization` and `x-api-key` (oxllm's own credentials), `x-oxllm-*`
+(routing hints), `x-forwarded-*` and `x-real-ip` (the client's network path, not
+the vendor's), and `host`, `content-length`, `content-type` and the other
+connection-framing headers (the HTTP client sets them). To send one of the
+network-path headers anyway, set it in the provider's `headers`; the value is
+then fixed per provider.
 
 #### Provider headers
 
-A provider can send fixed headers on every upstream request, and choose which
-client headers reach it:
+Use `headers` to send fixed headers to one provider (vendor attribution, a
+gateway tenant, a custom `User-Agent`), and `forward_client_headers` to choose
+which client headers it sees.
 
 ```toml
 [[providers]]
 name = "openrouter"
+enabled = true
 base_url = "https://openrouter.ai/api/v1/"
 api_key = "${OPENROUTER_API_KEY}"
 models = ["anthropic/claude-sonnet-4"]
-# Attribution headers OpenRouter asks for. ${VAR} expands like any other value.
+# OpenRouter's optional attribution headers. ${VAR} expands like any config value.
 headers = { "HTTP-Referer" = "https://example.com", "X-Title" = "my-app" }
-# Opt in to exactly these client headers (default: every x-* header).
+# Send this provider exactly these client headers (default: every x-* header).
 forward_client_headers = ["x-session-id", "user-agent"]
 ```
 
-- `headers` apply to **every** request that provider receives: chat,
+With that provider, a client sending `Authorization: Bearer <oxllm key>`,
+`x-session-id: s1`, `x-other: 1`, `x-oxllm-model: smart`,
+`x-forwarded-for: 203.0.113.9`, `user-agent: opencode/1.0`, `accept: application/json`
+and a `traceparent` results in an upstream request carrying:
+
+```
+Authorization: Bearer <the provider's api_key>     step 1 (the client's key is dropped)
+accept: application/json, traceparent: ...         step 2
+x-session-id: s1, user-agent: opencode/1.0         step 3 (the allowlist)
+HTTP-Referer: https://example.com, X-Title: my-app step 4
+```
+
+`x-other` is withheld by the allowlist; `x-oxllm-model` and `x-forwarded-for`
+are never forwarded. Without `forward_client_headers`, `x-other` and
+`x-session-id` would both pass and `user-agent` would not.
+
+The rules:
+
+- **`headers` apply to every request the provider receives**: chat,
   completions, embeddings, `/v1/messages`, Responses, and the Conversations
-  sub-resources (which carry no client headers, so only `headers` applies).
-  They are applied last and *replace* a same-named header oxllm would
-  otherwise send (`anthropic-version`, `accept`, a forwarded client header),
-  so exactly one value reaches the upstream.
-- Names are case-insensitive: two entries differing only in case are an error.
-  Values are validated at load and never echoed in an error or a log.
-- `headers` cannot name the provider's credential header (`Authorization`,
-  or the `auth_header`; `x-api-key` for `api = "anthropic"`). `auth_header`
-  stays the one way to say where the key goes: Azure OpenAI is
-  `auth_header = "api-key"`, not a `headers` entry. Framing headers (`Host`,
-  `Content-Length`, `Content-Type`, `Transfer-Encoding`, ...) are rejected too.
-- `forward_client_headers` unset keeps the default above. A list forwards
-  exactly those headers (case-insensitive, any name, not only `x-*`) and
-  nothing else; `[]` forwards none. `traceparent`, `tracestate`, `accept` and
-  the Anthropic path's `anthropic-*` headers are protocol headers, sent
-  regardless. A session header such as `x-session-id` is a client header like
-  any other, so it reaches every provider the default (or an allowlist naming
-  it) permits, including failover targets.
+  and Responses-by-id calls. Those last calls carry no client headers, so only
+  `headers` applies to them.
+- **A `headers` entry replaces a same-named header** (`accept`,
+  `anthropic-version`, `traceparent`, a forwarded client header), so exactly
+  one value is sent.
+- **The key has one home.** `headers` cannot name `Authorization`, `x-api-key`
+  or the provider's `auth_header`; use `api_key` for the key and `auth_header`
+  to move it. Framing headers (`Host`, `Content-Length`, `Content-Type`,
+  `Transfer-Encoding`, ...) are rejected too.
+- **Names are case-insensitive.** Two `headers` entries that differ only in
+  case are an error. Names in `forward_client_headers` that differ only in
+  case are treated as one.
+- **`forward_client_headers`**: unset means every `x-*` header except the
+  oxllm-owned ones. A list means exactly those headers, of any name (not only
+  `x-*`), and `[]` means none. Entries may not name anything oxllm owns, a
+  framing header, or the `auth_header`.
+- **A session header such as `x-session-id` is an ordinary client header.**
+  By default it reaches every provider, failover targets included. Use a
+  per-provider `forward_client_headers` to scope it.
+- **Validation happens at load and on reload.** An invalid name, value, or
+  forbidden entry fails `oxllm validate` and rejects a hot reload (the old
+  config keeps serving); the error names the provider and header but never
+  prints a value, since values may be secrets.
 
 ---
 
@@ -147,7 +183,7 @@ forward_client_headers = ["x-session-id", "user-agent"]
 * **OOM-Proof Telemetry**: Bounded OTel event channel (1024 cap) with non-blocking `try_send` drops. If `otelite` is offline, telemetry degrades gracefully and the proxy keeps running.
 * **DNS Fallback at Startup**: when system DNS fails to resolve a provider hostname (e.g. VPN DNS unreachable on a split-tunnel connection), oxllm queries configured nameservers directly over UDP, then `1.1.1.1` as a last resort. The fallback only activates when normal resolution fails; TLS SNI still uses the correct hostname. A warning is logged; the override clears on the next reload once DNS recovers. macOS only.
 * **Provider Headers**: per-provider `headers` (fixed, replace-not-append, validated at load) and an opt-in `forward_client_headers` allowlist, applied on every upstream path. See [Provider headers](#provider-headers).
-* **Broad Request Header Forwarding**: `traceparent`, `tracestate`, `accept`, and `x-*` headers (minus those oxllm owns) forwarded on every route; the Anthropic path additionally propagates `anthropic-version` and all `anthropic-*` headers, keeping prompt caching, extended thinking, and future beta features working without code changes. See [Header Forwarding](#-header-forwarding).
+* **Broad Request Header Forwarding**: `traceparent`, `tracestate`, `accept`, and `x-*` headers (minus those oxllm owns) forwarded upstream; the Anthropic path additionally propagates `anthropic-version` and all `anthropic-*` headers, keeping prompt caching, extended thinking, and future beta features working without code changes. See [Header Forwarding](#-header-forwarding).
 * **W3C Trace Context Propagation**: Extracts and injects `traceparent` headers for continuous trace spans.
 * **Dual-Stack IPv4/IPv6**: Configurable via `bind_family`: `"ipv4"` (default), `"ipv6"`, or `"dual"` for both.
 * **Unix-Style Environment Expansion**: Shell-style `${VAR}` replacement in TOML config values.
@@ -486,9 +522,9 @@ oxllm status
 | `upstream_timeout_secs` | Per-provider timeout override; lets a local provider fail over sooner than the server-wide default |
 | `cost_per_mtok` | Cost weight for the `cheapest` routing policy |
 | `first_byte_timeout_secs` | Streaming only: abandon the provider if no response headers arrive within this many seconds, opening its circuit immediately. Non-streaming ignores it (headers only arrive after the full generation) |
-| `auth_header` | OpenAI-format providers only: send `api_key` raw in this header instead of `Authorization: Bearer`, e.g. `auth_header = "X-Api-Key"` (Azure OpenAI: `"api-key"`) |
-| `headers` | Fixed headers sent on every request to this provider, e.g. `headers = { "HTTP-Referer" = "https://example.com" }`. Replace same-named defaults; may not name the credential header. See [Provider headers](#provider-headers) |
-| `forward_client_headers` | Client headers forwarded to this provider: unset = every `x-*` except oxllm-owned ones; a list = exactly those; `[]` = none |
+| `auth_header` | OpenAI-format providers only: send `api_key` raw in this header instead of `Authorization: Bearer`, e.g. `auth_header = "X-Api-Key"` |
+| `headers` | Fixed headers sent on every request to this provider, e.g. `headers = { "HTTP-Referer" = "https://example.com" }`. They replace same-named headers and cannot name `Authorization`, `x-api-key` or the `auth_header`. See [Provider headers](#provider-headers) |
+| `forward_client_headers` | Which client headers this provider receives: unset = every `x-*` header except oxllm-owned ones; a list = exactly those; `[]` = none. Tracing, `accept`, and `anthropic-*` headers are not affected. See [Provider headers](#provider-headers) |
 | `circuit_failure_threshold` | Override the server-wide failure count before a circuit opens |
 | `circuit_base_cooldown_secs` | Override the server-wide base cooldown before a half-open probe |
 

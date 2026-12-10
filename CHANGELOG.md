@@ -15,20 +15,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Responses-by-id forwarder, and *replace* a same-named header rather than
   appending, so exactly one value is sent. Validated at load on every path:
   invalid names or values, names differing only in case, framing headers and
-  the provider's credential header are errors that name the provider and
+  a credential header (`Authorization`, `x-api-key`, the `auth_header`) are errors that name the provider and
   header but never echo a value. `${VAR}` expansion is the existing
   whole-file expansion. Supersedes #5.
 - **`forward_client_headers`**: per-provider allowlist of client headers to
   forward upstream (any name, case-insensitive). Unset keeps today's default;
-  `[]` forwards none.
+  `[]` forwards none. It does not gate the provider's key, `traceparent`,
+  `tracestate`, `accept`, or the Anthropic path's `anthropic-*` headers, which
+  are always sent when present.
 
 ### Changed
 - **Client `x-*` passthrough no longer forwards headers oxllm owns**:
   `x-oxllm-*` (routing hints), `x-forwarded-*` and `x-real-ip` (the client's
   network path, previously sent to third-party vendors from any fronting
   proxy) are now withheld, as `x-api-key` and `authorization` always were.
-  Every other `x-*` header still passes through unchanged. Azure users should
-  use `auth_header = "api-key"` rather than a `headers` entry.
+  Every other `x-*` header still passes through unchanged. To send one of the
+  withheld headers anyway, set it in the provider's `headers`.
 
 ## [0.1.40] - 2026-12-10
 

@@ -144,7 +144,8 @@ pub struct ProviderConfig {
     /// applied last and replace any same-named header oxllm would otherwise
     /// send, so exactly one value reaches the upstream. `${VAR}` expansion
     /// comes from the whole-file expansion done at load. Naming the
-    /// credential header is an error: use `auth_header` for where the key
+    /// credential header (`Authorization`, `x-api-key` or the `auth_header`)
+    /// is an error: use `auth_header` for where the key
     /// goes.
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -201,20 +202,24 @@ fn is_framing_header(name: &str) -> bool {
 }
 
 impl ProviderConfig {
-    /// The header carrying this provider's credential upstream.
-    fn credential_header(&self) -> &str {
-        match (self.api, &self.auth_header) {
-            (ApiFormat::Anthropic, _) => "x-api-key",
-            (ApiFormat::Openai, Some(h)) => h.as_str(),
-            (ApiFormat::Openai, None) => "authorization",
-        }
+    /// Whether `name` (lower-case) is a header a provider's key travels in:
+    /// `Authorization` and `x-api-key` whatever the format, plus the
+    /// configured `auth_header`. Naming one in `headers` would send a second
+    /// credential, so it is an error: `auth_header` is the one way to say
+    /// where the key goes.
+    fn is_credential_header(&self, name: &str) -> bool {
+        name == "authorization"
+            || name == "x-api-key"
+            || self
+                .auth_header
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(name))
     }
 
     /// Parses and checks `headers` and `forward_client_headers`. Errors name
     /// the provider and header but never echo a value, which may be a secret.
     pub fn upstream_headers(&self) -> std::result::Result<UpstreamHeaders, String> {
         use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-        let credential = self.credential_header().to_ascii_lowercase();
 
         let mut custom = HeaderMap::new();
         for (raw_name, raw_value) in &self.headers {
@@ -230,16 +235,11 @@ impl ProviderConfig {
                     self.name, raw_name
                 ));
             }
-            if name.as_str() == credential {
+            if self.is_credential_header(name.as_str()) {
                 return Err(format!(
-                    "Provider '{}': headers entry '{}' is the credential header: {}",
-                    self.name,
-                    raw_name,
-                    if self.api == ApiFormat::Openai {
-                        "set the key with api_key and move it with auth_header"
-                    } else {
-                        "Anthropic providers send api_key in x-api-key"
-                    }
+                    "Provider '{}': headers entry '{}' is a credential header; \
+                     oxllm sends api_key itself, and auth_header sets which header carries it",
+                    self.name, raw_name
                 ));
             }
             let mut value = HeaderValue::from_str(raw_value).map_err(|_| {
@@ -269,7 +269,10 @@ impl ProviderConfig {
                         )
                     })?;
                     let n = name.as_str();
-                    if is_proxy_owned_header(n) || is_framing_header(n) || n == credential {
+                    if is_proxy_owned_header(n)
+                        || is_framing_header(n)
+                        || self.is_credential_header(n)
+                    {
                         return Err(format!(
                             "Provider '{}': forward_client_headers entry '{}' cannot be forwarded (oxllm owns it, it is a framing header, or it is the credential header)",
                             self.name, raw
@@ -1596,11 +1599,21 @@ vm = [{ provider = "p", model = "m" }]
         assert!(
             err("headers = { Content-Length = \"1\" }", "openai").contains("set by oxllm itself")
         );
-        // Not the credential, so allowed.
-        provider_with("headers = { x-api-key = \"v\" }")
-            .upstream_headers()
-            .unwrap();
-        provider_with("api = \"anthropic\"\nheaders = { Authorization = \"v\" }")
+        // The key travels in one place whatever the format: Authorization,
+        // x-api-key and the auth_header are all refused, so a second
+        // credential can never ride alongside it.
+        for api in ["openai", "anthropic"] {
+            assert!(err("headers = { Authorization = \"v\" }", api).contains("credential header"));
+            assert!(err("headers = { X-Api-Key = \"v\" }", api).contains("credential header"));
+        }
+        // Even with the key moved, Authorization stays refused.
+        assert!(err(
+            "auth_header = \"Api-Key\"\nheaders = { Authorization = \"v\" }",
+            "openai"
+        )
+        .contains("credential header"));
+        // Other authentication-looking headers are the operator's call.
+        provider_with("headers = { X-Tenant-Token = \"v\" }")
             .upstream_headers()
             .unwrap();
     }
