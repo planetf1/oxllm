@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a credential header (`Authorization`, `x-api-key`, the `auth_header`) are errors that name the provider and
   header but never echo a value. `${VAR}` expansion is the existing
   whole-file expansion. Supersedes #5.
+- **A query string on `base_url` is kept**: it is sent on every upstream
+  request, so Azure OpenAI's mandatory `?api-version=` works, together with
+  `auth_header = "api-key"`. `Url::join` used to discard it. On forwarded
+  Conversations calls it is merged with the client's own query. See the
+  README's Azure OpenAI section.
 - **`forward_client_headers`**: per-provider allowlist of client headers to
   forward upstream (any name, case-insensitive). Unset keeps today's default;
   `[]` forwards none. It does not gate the provider's key, `traceparent`,

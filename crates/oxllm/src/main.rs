@@ -7885,6 +7885,72 @@ vm = [
         assert!(raw.contains("x-api-key: key-a1"), "got: {raw}");
     }
 
+    /// An Azure OpenAI style provider: the deployment is in the `base_url`
+    /// path, a mandatory `api-version` rides in its query, the key travels in
+    /// `api-key`. The query must reach the upstream on chat and on a
+    /// forwarded Conversations call (merged with the client's own query).
+    #[tokio::test]
+    async fn test_base_url_query_is_kept_azure_style() {
+        let rec = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let conv = r#"{"id":"conv_1","object":"conversation","created_at":1,"metadata":{}}"#;
+        let addr = spawn_raw_recording_upstream(
+            vec![
+                http_json("200 OK", CHAT_OK),
+                http_json("200 OK", conv),
+                http_json("200 OK", r#"{"object":"list","data":[]}"#),
+            ],
+            rec.clone(),
+        )
+        .await;
+        let mut p = test_provider("az", addr, ApiFormat::Openai);
+        p.base_url = Url::parse(&format!(
+            "http://{addr}/openai/deployments/gpt-4o/?api-version=2024-10-21"
+        ))
+        .unwrap();
+        p.tuning.auth_header = Some(reqwest::header::HeaderName::from_static("api-key"));
+        let (proxy, _s) = spawn_messages_proxy(vec![p], vec![]).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1", proxy);
+
+        let res = client
+            .post(format!("{base}/chat/completions"))
+            .json(&hdr_chat_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let res = client
+            .post(format!("{base}/conversations"))
+            .header("x-oxllm-model", "vm")
+            .json(&serde_json::json!({"items": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let res = client
+            .get(format!("{base}/conversations/conv_1/items?order=asc"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        let raws = rec.lock().await.clone();
+        let line = |i: usize| raws[i].lines().next().unwrap_or_default().to_string();
+        assert_eq!(
+            line(0),
+            "POST /openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21 HTTP/1.1"
+        );
+        assert!(raws[0].to_ascii_lowercase().contains("api-key: key-az"));
+        assert_eq!(
+            line(1),
+            "POST /openai/deployments/gpt-4o/conversations?api-version=2024-10-21 HTTP/1.1"
+        );
+        assert_eq!(
+            line(2),
+            "GET /openai/deployments/gpt-4o/conversations/conv_1/items?api-version=2024-10-21&order=asc HTTP/1.1"
+        );
+    }
+
     /// A configured header replaces a same-named default instead of
     /// appending a second value, and `traceparent` still reaches upstream.
     #[tokio::test]

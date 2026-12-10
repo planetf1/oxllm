@@ -134,6 +134,28 @@ HTTP-Referer: https://example.com, X-Title: my-app step 4
 are never forwarded. Without `forward_client_headers`, `x-other` and
 `x-session-id` would both pass and `user-agent` would not.
 
+#### Azure OpenAI
+
+Azure puts the deployment in the URL path, requires an `api-version` query
+parameter on every request, and takes the key in an `api-key` header. oxllm
+supports all three: a query string on `base_url` is kept (and merged with the
+client's own query on forwarded Conversations calls), and `auth_header` moves
+the key. Give each deployment its own provider, and keep the `/` before the `?`:
+
+```toml
+[[providers]]
+name = "azure-gpt4o"
+enabled = true
+base_url = "https://my-resource.openai.azure.com/openai/deployments/gpt-4o/?api-version=2024-10-21"
+api_key = "${AZURE_OPENAI_API_KEY}"
+auth_header = "api-key"
+models = ["gpt-4o"]
+```
+
+A chat request then reaches
+`https://my-resource.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21`
+with `api-key: <key>` and no `Authorization` header.
+
 The rules:
 
 - **`headers` apply to every request the provider receives**: chat,
@@ -510,7 +532,7 @@ oxllm status
 |---|---|
 | `name` | Unique identifier used in virtual model entries |
 | `enabled` | `true`/`false` — excluded from routing when false |
-| `base_url` | Provider endpoint, trailing `/v1/` required |
+| `base_url` | Provider endpoint, trailing `/` required (`/v1/`). A query string is kept and sent on every request, e.g. Azure OpenAI's `?api-version=` (see [Azure OpenAI](#azure-openai)) |
 | `api_key` | Credential; `${VAR}` env references supported |
 | `models` | List of model names this provider accepts |
 | `api` | `"openai"` (default) or `"anthropic"` — determines which routes this provider handles |

@@ -1680,7 +1680,7 @@ async fn proxy_request(
         let rewritten_body = Bytes::from(serde_json::to_vec(&payload).unwrap());
 
         // 2. Safely parse base URL and join embeddings path (Url::joinTrailingSlashes mitigation)
-        let endpoint_url = match selected.base_url.join(spec.path) {
+        let endpoint_url = match join_upstream(&selected.base_url, spec.path, None) {
             Ok(url) => url,
             Err(e) => {
                 error!("Invalid base URL path join for {}: {}", selected.name, e);
@@ -3210,10 +3210,11 @@ async fn discover_state_owner(
         ) {
             continue;
         }
-        let Ok(url) = provider
-            .base_url
-            .join(&format!("{}/{}", state.kind.collection(), state.id))
-        else {
+        let Ok(url) = join_upstream(
+            &provider.base_url,
+            &format!("{}/{}", state.kind.collection(), state.id),
+            None,
+        ) else {
             continue;
         };
         let req = app_state
@@ -3436,7 +3437,7 @@ async fn forward_to_state_owner(
         path.push('/');
         path.push_str(segment);
     }
-    let mut url = match provider.base_url.join(&path) {
+    let url = match join_upstream(&provider.base_url, &path, uri.query()) {
         Ok(url) => url,
         Err(e) => {
             error!("Invalid base URL path join for {}: {}", provider.name, e);
@@ -3447,7 +3448,6 @@ async fn forward_to_state_owner(
             );
         },
     };
-    url.set_query(uri.query());
 
     let start = Instant::now();
     let mut req = app_state
@@ -3620,6 +3620,26 @@ fn with_provider_auth(
     }
 }
 
+/// Joins a route `path` onto a provider's `base_url`, keeping the query
+/// string configured on `base_url`. `Url::join` discards it, which would drop
+/// a vendor's mandatory query parameter (Azure OpenAI's `api-version`).
+/// `extra_query` (the client's own query on a forwarded call) is appended
+/// after it.
+fn join_upstream(
+    base: &reqwest::Url,
+    path: &str,
+    extra_query: Option<&str>,
+) -> Result<reqwest::Url, String> {
+    let mut url = base.join(path).map_err(|e| e.to_string())?;
+    let query = match (base.query(), extra_query) {
+        (Some(b), Some(e)) => Some(format!("{b}&{e}")),
+        (Some(q), None) | (None, Some(q)) => Some(q.to_string()),
+        (None, None) => None,
+    };
+    url.set_query(query.as_deref());
+    Ok(url)
+}
+
 /// Adds the headers a provider's configuration controls, after everything
 /// oxllm sets itself. In order:
 ///
@@ -3659,6 +3679,28 @@ fn apply_client_and_provider_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_join_upstream_keeps_and_merges_queries() {
+        let join = |base: &str, path: &str, extra: Option<&str>| {
+            join_upstream(&reqwest::Url::parse(base).unwrap(), path, extra)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            join("http://h/v1/", "chat/completions", None),
+            "http://h/v1/chat/completions"
+        );
+        assert_eq!(
+            join("http://h/d/?api-version=1", "chat/completions", None),
+            "http://h/d/chat/completions?api-version=1"
+        );
+        assert_eq!(
+            join("http://h/d/?api-version=1", "x", Some("order=asc")),
+            "http://h/d/x?api-version=1&order=asc"
+        );
+        assert_eq!(join("http://h/v1/", "x", Some("a=b")), "http://h/v1/x?a=b");
+    }
 
     /// The depth-cap path is unreachable through a request while config
     /// validation holds (it caps chains at the same depth), so the test
