@@ -351,6 +351,9 @@ pub struct ProviderTuning {
     /// Send the API key raw in this header instead of `Authorization: Bearer`
     /// (OpenAI-format providers only). Validated at config load.
     pub auth_header: Option<reqwest::header::HeaderName>,
+    /// Static provider headers and the client-header allowlist, parsed once
+    /// at state build. Validated at config load.
+    pub upstream: std::sync::Arc<crate::config::UpstreamHeaders>,
 }
 
 #[derive(Debug)]
@@ -749,6 +752,8 @@ pub struct SelectedProvider {
     pub upstream_timeout_secs: Option<u64>,
     /// Header carrying the key instead of `Authorization: Bearer`.
     pub auth_header: Option<reqwest::header::HeaderName>,
+    /// Static provider headers and the client-header allowlist.
+    pub upstream: std::sync::Arc<crate::config::UpstreamHeaders>,
 }
 
 pub struct AppState {

@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Provider `headers`**: a provider can send fixed headers on every upstream
+  request (`headers = { "HTTP-Referer" = "https://example.com" }`), for
+  vendor attribution, tenant or gateway routing, and custom `User-Agent`.
+  They are applied on every path, including the Conversations and
+  Responses-by-id forwarder, and *replace* a same-named header rather than
+  appending, so exactly one value is sent. Validated at load on every path:
+  invalid names or values, names differing only in case, framing headers and
+  a credential header (`Authorization`, `x-api-key`, the `auth_header`) are errors that name the provider and
+  header but never echo a value. `${VAR}` expansion is the existing
+  whole-file expansion. Supersedes #5.
+- **A query string on `base_url` is kept**: it is sent on every upstream
+  request, so Azure OpenAI's mandatory `?api-version=` works, together with
+  `auth_header = "api-key"`. `Url::join` used to discard it. On forwarded
+  Conversations calls it is merged with the client's own query. See the
+  README's Azure OpenAI section.
+- **`forward_client_headers`**: per-provider allowlist of client headers to
+  forward upstream (any name, case-insensitive). Unset keeps today's default;
+  `[]` forwards none. It does not gate the provider's key, `traceparent`,
+  `tracestate`, `accept`, or the Anthropic path's `anthropic-*` headers, which
+  are always sent when present.
+
+### Changed
+- **Client `x-*` passthrough no longer forwards headers oxllm owns**:
+  `x-oxllm-*` (routing hints), `x-forwarded-*` and `x-real-ip` (the client's
+  network path, previously sent to third-party vendors from any fronting
+  proxy) are now withheld, as `x-api-key` and `authorization` always were.
+  Every other `x-*` header still passes through unchanged. To send one of the
+  withheld headers anyway, set it in the provider's `headers`.
+
 ## [0.1.40] - 2026-12-10
 
 ### Fixed

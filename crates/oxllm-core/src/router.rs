@@ -400,6 +400,7 @@ impl AdaptivePriorityStrategy {
                     model_probe: held.1,
                     upstream_timeout_secs: provider.upstream_timeout_secs,
                     auth_header: provider.tuning.auth_header.clone(),
+                    upstream: provider.tuning.upstream.clone(),
                 },
             ));
         }
@@ -511,6 +512,7 @@ impl RoutingStrategy for AdaptivePriorityStrategy {
                     model_probe: false,
                     upstream_timeout_secs: provider.upstream_timeout_secs,
                     auth_header: provider.tuning.auth_header.clone(),
+                    upstream: provider.tuning.upstream.clone(),
                 });
             }
         }

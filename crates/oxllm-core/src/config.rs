@@ -139,6 +139,154 @@ pub struct ProviderConfig {
     /// `Authorization: Bearer` (e.g. `"X-Api-Key"` for gateways that reject Bearer).
     #[serde(default)]
     pub auth_header: Option<String>,
+    /// Static headers sent on every upstream request to this provider
+    /// (`headers = { "HTTP-Referer" = "https://example.com" }`). They are
+    /// applied last and replace any same-named header oxllm would otherwise
+    /// send, so exactly one value reaches the upstream. `${VAR}` expansion
+    /// comes from the whole-file expansion done at load. Naming the
+    /// credential header (`Authorization`, `x-api-key` or the `auth_header`)
+    /// is an error: use `auth_header` for where the key
+    /// goes.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Which client request headers reach this provider. Unset (default):
+    /// every `x-*` header except those oxllm owns (`x-api-key`,
+    /// `x-oxllm-*`, `x-forwarded-*`, `x-real-ip`). A list: exactly these
+    /// headers, and nothing else (an empty list forwards none). Names
+    /// oxllm owns, framing headers and the provider's credential header are
+    /// rejected at load.
+    #[serde(default)]
+    pub forward_client_headers: Option<Vec<String>>,
+}
+
+/// A provider's parsed header configuration. Built once, at config
+/// validation and at state build, so requests do no per-call parsing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpstreamHeaders {
+    /// Static provider headers, values marked sensitive so `Debug` and the
+    /// HTTP client's logging never print them.
+    pub custom: reqwest::header::HeaderMap,
+    /// `None`: the default `x-*` passthrough. `Some`: the exact allowlist.
+    pub forward: Option<Vec<reqwest::header::HeaderName>>,
+}
+
+/// Headers oxllm owns: never forwarded from a client, whatever the
+/// configuration says. `x-api-key` and `authorization` are the proxy's own
+/// inbound credentials, `x-oxllm-*` routing hints, and `x-forwarded-*` /
+/// `x-real-ip` describe the client's network path, not the vendor's.
+pub fn is_proxy_owned_header(name: &str) -> bool {
+    matches!(
+        name,
+        "authorization" | "proxy-authorization" | "x-api-key" | "x-real-ip"
+    ) || name.starts_with("x-oxllm-")
+        || name.starts_with("x-forwarded-")
+}
+
+/// Headers describing the connection or message framing: oxllm (via the
+/// HTTP client) sets them itself, so configuring one would corrupt the
+/// request.
+fn is_framing_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host"
+            | "content-length"
+            | "content-type"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
+}
+
+impl ProviderConfig {
+    /// Whether `name` (lower-case) is a header a provider's key travels in:
+    /// `Authorization` and `x-api-key` whatever the format, plus the
+    /// configured `auth_header`. Naming one in `headers` would send a second
+    /// credential, so it is an error: `auth_header` is the one way to say
+    /// where the key goes.
+    fn is_credential_header(&self, name: &str) -> bool {
+        name == "authorization"
+            || name == "x-api-key"
+            || self
+                .auth_header
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(name))
+    }
+
+    /// Parses and checks `headers` and `forward_client_headers`. Errors name
+    /// the provider and header but never echo a value, which may be a secret.
+    pub fn upstream_headers(&self) -> std::result::Result<UpstreamHeaders, String> {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+        let mut custom = HeaderMap::new();
+        for (raw_name, raw_value) in &self.headers {
+            let name = HeaderName::from_bytes(raw_name.as_bytes()).map_err(|_| {
+                format!(
+                    "Provider '{}': headers entry '{}' is not a valid HTTP header name",
+                    self.name, raw_name
+                )
+            })?;
+            if is_framing_header(name.as_str()) {
+                return Err(format!(
+                    "Provider '{}': headers entry '{}' is set by oxllm itself and cannot be configured",
+                    self.name, raw_name
+                ));
+            }
+            if self.is_credential_header(name.as_str()) {
+                return Err(format!(
+                    "Provider '{}': headers entry '{}' is a credential header; \
+                     oxllm sends api_key itself, and auth_header sets which header carries it",
+                    self.name, raw_name
+                ));
+            }
+            let mut value = HeaderValue::from_str(raw_value).map_err(|_| {
+                format!(
+                    "Provider '{}': headers entry '{}' has a value that is not a valid HTTP header value",
+                    self.name, raw_name
+                )
+            })?;
+            value.set_sensitive(true);
+            if custom.insert(name, value).is_some() {
+                return Err(format!(
+                    "Provider '{}': headers entry '{}' duplicates another entry that differs only in case",
+                    self.name, raw_name
+                ));
+            }
+        }
+
+        let forward = match &self.forward_client_headers {
+            None => None,
+            Some(list) => {
+                let mut names: Vec<HeaderName> = Vec::with_capacity(list.len());
+                for raw in list {
+                    let name = HeaderName::from_bytes(raw.as_bytes()).map_err(|_| {
+                        format!(
+                            "Provider '{}': forward_client_headers entry '{}' is not a valid HTTP header name",
+                            self.name, raw
+                        )
+                    })?;
+                    let n = name.as_str();
+                    if is_proxy_owned_header(n)
+                        || is_framing_header(n)
+                        || self.is_credential_header(n)
+                    {
+                        return Err(format!(
+                            "Provider '{}': forward_client_headers entry '{}' cannot be forwarded (oxllm owns it, it is a framing header, or it is the credential header)",
+                            self.name, raw
+                        ));
+                    }
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                Some(names)
+            },
+        };
+        Ok(UpstreamHeaders { custom, forward })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,6 +609,7 @@ impl Config {
                     )));
                 }
             }
+            p.upstream_headers().map_err(OxllmError::ConfigLoad)?;
         }
 
         // 6. Weights must be positive
@@ -1384,6 +1533,147 @@ vm = [{ provider = "p", model = "m" }]
             .unwrap_err()
             .to_string()
             .contains("only to api"));
+    }
+
+    /// Parses one provider from TOML lines appended to the required fields.
+    fn provider_with(extra: &str) -> ProviderConfig {
+        toml::from_str(&format!(
+            "name = \"p\"\nenabled = true\nbase_url = \"http://x/v1/\"\napi_key = \"k\"\nmodels = [\"m\"]\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_provider_headers_parse_inline_and_table_forms_and_default_empty() {
+        let p = provider_with("");
+        assert!(p.headers.is_empty());
+        assert_eq!(p.forward_client_headers, None);
+        let up = p.upstream_headers().unwrap();
+        assert!(up.custom.is_empty() && up.forward.is_none());
+
+        let inline = provider_with("headers = { \"HTTP-Referer\" = \"https://e.test\" }");
+        assert_eq!(
+            inline.upstream_headers().unwrap().custom["http-referer"],
+            "https://e.test"
+        );
+
+        // The table form must be written after the plain keys.
+        let table: ProviderConfig = toml::from_str(
+            "name = \"p\"\nenabled = true\nbase_url = \"http://x/\"\napi_key = \"k\"\nmodels = [\"m\"]\n[headers]\nX-Title = \"oxllm\"\n",
+        )
+        .unwrap();
+        assert_eq!(table.upstream_headers().unwrap().custom["x-title"], "oxllm");
+    }
+
+    #[test]
+    fn test_provider_headers_validation() {
+        let err = |extra: &str, api: &str| {
+            provider_with(&format!("api = \"{api}\"\n{extra}"))
+                .upstream_headers()
+                .unwrap_err()
+        };
+        // A value with a newline is invalid, and the error never echoes it.
+        let e = err("headers = { X-A = \"bad\\nvalue\" }", "openai");
+        assert!(
+            e.contains("not a valid HTTP header value") && !e.contains("bad"),
+            "{e}"
+        );
+        assert!(err("headers = { \"bad name\" = \"v\" }", "openai")
+            .contains("not a valid HTTP header name"));
+        // Case-variant duplicates both pass a plain map and would both be sent.
+        assert!(err(
+            "headers = { Authorization-X = \"1\", authorization-x = \"2\" }",
+            "openai"
+        )
+        .contains("differs only in case"));
+        // The credential header is auth_header's job, per format.
+        assert!(err("headers = { Authorization = \"v\" }", "openai").contains("credential header"));
+        assert!(err(
+            "headers = { api-key = \"v\" }\nauth_header = \"Api-Key\"",
+            "openai"
+        )
+        .contains("credential header"));
+        assert!(err("headers = { X-Api-Key = \"v\" }", "anthropic").contains("credential header"));
+        // Framing headers are the HTTP client's.
+        assert!(err("headers = { Host = \"v\" }", "openai").contains("set by oxllm itself"));
+        assert!(
+            err("headers = { Content-Length = \"1\" }", "openai").contains("set by oxllm itself")
+        );
+        // The key travels in one place whatever the format: Authorization,
+        // x-api-key and the auth_header are all refused, so a second
+        // credential can never ride alongside it.
+        for api in ["openai", "anthropic"] {
+            assert!(err("headers = { Authorization = \"v\" }", api).contains("credential header"));
+            assert!(err("headers = { X-Api-Key = \"v\" }", api).contains("credential header"));
+        }
+        // Even with the key moved, Authorization stays refused.
+        assert!(err(
+            "auth_header = \"Api-Key\"\nheaders = { Authorization = \"v\" }",
+            "openai"
+        )
+        .contains("credential header"));
+        // Other authentication-looking headers are the operator's call.
+        provider_with("headers = { X-Tenant-Token = \"v\" }")
+            .upstream_headers()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_forward_client_headers_validation() {
+        let err = |list: &str| {
+            provider_with(&format!("forward_client_headers = {list}"))
+                .upstream_headers()
+                .unwrap_err()
+        };
+        for denied in [
+            "authorization",
+            "x-api-key",
+            "x-oxllm-model",
+            "x-forwarded-for",
+            "x-real-ip",
+            "host",
+        ] {
+            assert!(
+                err(&format!("[\"{denied}\"]")).contains("cannot be forwarded"),
+                "{denied}"
+            );
+        }
+        assert!(err("[\"bad name\"]").contains("not a valid HTTP header name"));
+        let p =
+            provider_with("auth_header = \"X-Gw-Key\"\nforward_client_headers = [\"x-gw-key\"]");
+        assert!(p
+            .upstream_headers()
+            .unwrap_err()
+            .contains("cannot be forwarded"));
+
+        let ok = provider_with(
+            "forward_client_headers = [\"X-Session-Id\", \"x-session-id\", \"user-agent\"]",
+        )
+        .upstream_headers()
+        .unwrap();
+        assert_eq!(ok.forward.unwrap().len(), 2, "duplicates collapse");
+        assert_eq!(
+            provider_with("forward_client_headers = []")
+                .upstream_headers()
+                .unwrap()
+                .forward,
+            Some(vec![])
+        );
+    }
+
+    /// `validate()` runs the header checks on every load path, naming the
+    /// provider.
+    #[test]
+    fn test_validate_rejects_bad_provider_headers() {
+        let mut config = minimal_config();
+        config.providers[0]
+            .headers
+            .insert("Authorization".into(), "x".into());
+        let e = config.validate().unwrap_err().to_string();
+        assert!(
+            e.contains("Provider 'p'") && e.contains("credential header"),
+            "{e}"
+        );
     }
 
     // ---- nested virtual models ------------------------------------------

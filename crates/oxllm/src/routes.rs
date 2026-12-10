@@ -1680,7 +1680,7 @@ async fn proxy_request(
         let rewritten_body = Bytes::from(serde_json::to_vec(&payload).unwrap());
 
         // 2. Safely parse base URL and join embeddings path (Url::joinTrailingSlashes mitigation)
-        let endpoint_url = match selected.base_url.join(spec.path) {
+        let endpoint_url = match join_upstream(&selected.base_url, spec.path, None) {
             Ok(url) => url,
             Err(e) => {
                 error!("Invalid base URL path join for {}: {}", selected.name, e);
@@ -1726,21 +1726,13 @@ async fn proxy_request(
         };
 
         // Propagate tracing and accept headers if present. accept tells the
-        // upstream whether the client expects SSE or JSON, and x-* headers
-        // carry client-side tracing and debugging context.
+        // upstream whether the client expects SSE or JSON.
         for name in &["traceparent", "tracestate", "accept"] {
             if let Some(value) = headers.get(*name) {
                 req = req.header(*name, value.clone());
             }
         }
-        for (key, value) in headers.iter() {
-            if key.as_str().starts_with("x-") {
-                // Skip x-api-key: auth is set per-provider above.
-                if key.as_str() != "x-api-key" {
-                    req = req.header(key.clone(), value.clone());
-                }
-            }
-        }
+        req = apply_client_and_provider_headers(req, &selected.upstream, Some(&headers));
 
         debug!(
             "{} request routing to {} (attempt {})",
@@ -3218,10 +3210,11 @@ async fn discover_state_owner(
         ) {
             continue;
         }
-        let Ok(url) = provider
-            .base_url
-            .join(&format!("{}/{}", state.kind.collection(), state.id))
-        else {
+        let Ok(url) = join_upstream(
+            &provider.base_url,
+            &format!("{}/{}", state.kind.collection(), state.id),
+            None,
+        ) else {
             continue;
         };
         let req = app_state
@@ -3232,7 +3225,8 @@ async fn discover_state_owner(
                     .upstream_timeout_secs
                     .unwrap_or(app_state.upstream_timeout_secs),
             ));
-        let res = with_provider_auth(req, provider.tuning.auth_header.as_ref(), &provider.api_key)
+        let req = with_provider_auth(req, provider.tuning.auth_header.as_ref(), &provider.api_key);
+        let res = apply_client_and_provider_headers(req, &provider.tuning.upstream, None)
             .send()
             .await;
         match res {
@@ -3443,7 +3437,7 @@ async fn forward_to_state_owner(
         path.push('/');
         path.push_str(segment);
     }
-    let mut url = match provider.base_url.join(&path) {
+    let url = match join_upstream(&provider.base_url, &path, uri.query()) {
         Ok(url) => url,
         Err(e) => {
             error!("Invalid base URL path join for {}: {}", provider.name, e);
@@ -3454,7 +3448,6 @@ async fn forward_to_state_owner(
             );
         },
     };
-    url.set_query(uri.query());
 
     let start = Instant::now();
     let mut req = app_state
@@ -3466,6 +3459,7 @@ async fn forward_to_state_owner(
                 .unwrap_or(app_state.upstream_timeout_secs),
         ));
     req = with_provider_auth(req, provider.tuning.auth_header.as_ref(), &provider.api_key);
+    req = apply_client_and_provider_headers(req, &provider.tuning.upstream, None);
     if !body.is_empty() {
         req = req.header("Content-Type", "application/json").body(body);
     }
@@ -3626,9 +3620,87 @@ fn with_provider_auth(
     }
 }
 
+/// Joins a route `path` onto a provider's `base_url`, keeping the query
+/// string configured on `base_url`. `Url::join` discards it, which would drop
+/// a vendor's mandatory query parameter (Azure OpenAI's `api-version`).
+/// `extra_query` (the client's own query on a forwarded call) is appended
+/// after it.
+fn join_upstream(
+    base: &reqwest::Url,
+    path: &str,
+    extra_query: Option<&str>,
+) -> Result<reqwest::Url, String> {
+    let mut url = base.join(path).map_err(|e| e.to_string())?;
+    let query = match (base.query(), extra_query) {
+        (Some(b), Some(e)) => Some(format!("{b}&{e}")),
+        (Some(q), None) | (None, Some(q)) => Some(q.to_string()),
+        (None, None) => None,
+    };
+    url.set_query(query.as_deref());
+    Ok(url)
+}
+
+/// Adds the headers a provider's configuration controls, after everything
+/// oxllm sets itself. In order:
+///
+/// 1. client headers, when the request carries any: the provider's
+///    `forward_client_headers` allowlist, or by default every `x-*` header
+///    except those oxllm owns (see [`is_proxy_owned_header`]);
+/// 2. the provider's static `headers`, applied with
+///    `RequestBuilder::headers`, which *replaces* a same-named header
+///    rather than appending, so the configured value is the only one sent.
+fn apply_client_and_provider_headers(
+    mut req: reqwest::RequestBuilder,
+    upstream: &oxllm_core::config::UpstreamHeaders,
+    client: Option<&HeaderMap>,
+) -> reqwest::RequestBuilder {
+    if let Some(client) = client {
+        let mut forwarded = HeaderMap::new();
+        for (name, value) in client.iter() {
+            let n = name.as_str();
+            let wanted = match &upstream.forward {
+                Some(list) => list.contains(name),
+                None => n.starts_with("x-"),
+            };
+            if wanted && !oxllm_core::config::is_proxy_owned_header(n) {
+                forwarded.append(name.clone(), value.clone());
+            }
+        }
+        if !forwarded.is_empty() {
+            req = req.headers(forwarded);
+        }
+    }
+    if !upstream.custom.is_empty() {
+        req = req.headers(upstream.custom.clone());
+    }
+    req
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_join_upstream_keeps_and_merges_queries() {
+        let join = |base: &str, path: &str, extra: Option<&str>| {
+            join_upstream(&reqwest::Url::parse(base).unwrap(), path, extra)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            join("http://h/v1/", "chat/completions", None),
+            "http://h/v1/chat/completions"
+        );
+        assert_eq!(
+            join("http://h/d/?api-version=1", "chat/completions", None),
+            "http://h/d/chat/completions?api-version=1"
+        );
+        assert_eq!(
+            join("http://h/d/?api-version=1", "x", Some("order=asc")),
+            "http://h/d/x?api-version=1&order=asc"
+        );
+        assert_eq!(join("http://h/v1/", "x", Some("a=b")), "http://h/v1/x?a=b");
+    }
 
     /// The depth-cap path is unreachable through a request while config
     /// validation holds (it caps chains at the same depth), so the test

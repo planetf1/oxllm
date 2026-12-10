@@ -668,6 +668,7 @@ fn build_app_state(config: Config, previous: Option<&AppState>) -> Result<AppSta
             ),
             None => None,
         };
+        let upstream = Arc::new(p.upstream_headers()?);
         let mut state = ProviderState {
             name: p.name,
             base_url: url,
@@ -681,6 +682,7 @@ fn build_app_state(config: Config, previous: Option<&AppState>) -> Result<AppSta
                 circuit_base_cooldown_secs: p.circuit_base_cooldown_secs,
                 first_byte_timeout_secs: p.first_byte_timeout_secs,
                 auth_header,
+                upstream,
             },
             circuit: Arc::new(RwLock::new(CircuitState::Closed)),
             consecutive_failures: Arc::new(RwLock::new(0)),
@@ -7286,6 +7288,10 @@ vm = [
                 axum::routing::post(routes::create_chat_completions).layer(gate()),
             )
             .route(
+                "/v1/embeddings",
+                axum::routing::post(routes::create_embeddings).layer(gate()),
+            )
+            .route(
                 "/v1/responses",
                 axum::routing::post(routes::create_responses).layer(gate()),
             )
@@ -7746,6 +7752,331 @@ vm = [
         let raw = rec.lock().await[0].to_ascii_lowercase();
         assert!(raw.contains("x-api-key: key-r1"), "got: {raw}");
         assert!(!raw.contains("authorization:"), "got: {raw}");
+    }
+
+    /// Builds a provider's parsed header config from its extra config
+    /// fields (`headers`, `forward_client_headers`), through the same parser
+    /// the daemon uses.
+    fn upstream_from(extra: Value, api: ApiFormat) -> Arc<oxllm_core::config::UpstreamHeaders> {
+        let mut cfg = serde_json::json!({
+            "name": "p", "enabled": true, "base_url": "http://x/v1/",
+            "api_key": "k", "models": ["m"],
+            "api": if api == ApiFormat::Openai { "openai" } else { "anthropic" },
+        });
+        cfg.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let cfg: oxllm_core::config::ProviderConfig = serde_json::from_value(cfg).unwrap();
+        Arc::new(cfg.upstream_headers().unwrap())
+    }
+
+    /// How many times `name` appears as a header in a raw recorded request.
+    fn header_count(raw: &str, name: &str) -> usize {
+        raw.to_ascii_lowercase()
+            .lines()
+            .take_while(|l| !l.is_empty())
+            .filter(|l| l.starts_with(&format!("{name}:")))
+            .count()
+    }
+
+    fn hdr_chat_body() -> Value {
+        serde_json::json!({"model":"vm","messages":[{"role":"user","content":"x"}]})
+    }
+
+    const CHAT_OK: &str = r#"{"choices":[{"message":{"role":"assistant","content":"x"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+
+    /// A provider's configured headers reach the upstream on every request
+    /// path: chat, embeddings, `/v1/messages` (Anthropic format), and a
+    /// Conversations sub-resource call.
+    #[tokio::test]
+    async fn test_provider_headers_reach_every_request_path() {
+        let rec_o = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let conv = r#"{"id":"conv_1","object":"conversation","created_at":1,"metadata":{}}"#;
+        let emb = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":1,"total_tokens":1}}"#;
+        let ao = spawn_raw_recording_upstream(
+            vec![
+                http_json("200 OK", CHAT_OK),
+                http_json("200 OK", emb),
+                http_json("200 OK", conv),
+                http_json("200 OK", conv),
+            ],
+            rec_o.clone(),
+        )
+        .await;
+        let rec_a = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let aa =
+            spawn_raw_recording_upstream(vec![http_json("200 OK", MSG_OK)], rec_a.clone()).await;
+        let mut po = test_provider("o1", ao, ApiFormat::Openai);
+        po.tuning.upstream = upstream_from(
+            serde_json::json!({"headers": {"HTTP-Referer": "https://example.test", "X-Title": "oxllm"}}),
+            ApiFormat::Openai,
+        );
+        let mut pa = test_provider("a1", aa, ApiFormat::Anthropic);
+        pa.tuning.upstream = upstream_from(
+            serde_json::json!({"headers": {"X-Gateway-Tenant": "t-42"}}),
+            ApiFormat::Anthropic,
+        );
+        let (proxy, state) = spawn_messages_proxy(vec![po, pa], vec![]).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1", proxy);
+
+        let res = client
+            .post(format!("{base}/chat/completions"))
+            .json(&hdr_chat_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let res = client
+            .post(format!("{base}/embeddings"))
+            .json(&serde_json::json!({"model":"vm","input":"x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let res = client
+            .post(format!("{base}/conversations"))
+            .header("x-oxllm-model", "vm")
+            .json(&serde_json::json!({"items": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            state.response_affinity.pinned_provider("conv_1").as_deref(),
+            Some("o1")
+        );
+        let res = client
+            .get(format!("{base}/conversations/conv_1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        let raws = rec_o.lock().await.clone();
+        assert_eq!(raws.len(), 4, "got: {raws:?}");
+        for (i, what) in [
+            "chat",
+            "embeddings",
+            "conversation create",
+            "conversation get",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = raws[i].to_ascii_lowercase();
+            assert!(
+                r.contains("http-referer: https://example.test"),
+                "{what}: {r}"
+            );
+            assert!(r.contains("x-title: oxllm"), "{what}: {r}");
+            assert!(r.contains("authorization: bearer key-o1"), "{what}: {r}");
+        }
+
+        let res = client
+            .post(format!("{base}/messages"))
+            .json(&messages_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let raw = rec_a.lock().await[0].to_ascii_lowercase();
+        assert!(raw.contains("x-gateway-tenant: t-42"), "got: {raw}");
+        assert!(raw.contains("x-api-key: key-a1"), "got: {raw}");
+    }
+
+    /// An Azure OpenAI style provider: the deployment is in the `base_url`
+    /// path, a mandatory `api-version` rides in its query, the key travels in
+    /// `api-key`. The query must reach the upstream on chat and on a
+    /// forwarded Conversations call (merged with the client's own query).
+    #[tokio::test]
+    async fn test_base_url_query_is_kept_azure_style() {
+        let rec = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let conv = r#"{"id":"conv_1","object":"conversation","created_at":1,"metadata":{}}"#;
+        let addr = spawn_raw_recording_upstream(
+            vec![
+                http_json("200 OK", CHAT_OK),
+                http_json("200 OK", conv),
+                http_json("200 OK", r#"{"object":"list","data":[]}"#),
+            ],
+            rec.clone(),
+        )
+        .await;
+        let mut p = test_provider("az", addr, ApiFormat::Openai);
+        p.base_url = Url::parse(&format!(
+            "http://{addr}/openai/deployments/gpt-4o/?api-version=2024-10-21"
+        ))
+        .unwrap();
+        p.tuning.auth_header = Some(reqwest::header::HeaderName::from_static("api-key"));
+        let (proxy, _s) = spawn_messages_proxy(vec![p], vec![]).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{}/v1", proxy);
+
+        let res = client
+            .post(format!("{base}/chat/completions"))
+            .json(&hdr_chat_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let res = client
+            .post(format!("{base}/conversations"))
+            .header("x-oxllm-model", "vm")
+            .json(&serde_json::json!({"items": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let res = client
+            .get(format!("{base}/conversations/conv_1/items?order=asc"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        let raws = rec.lock().await.clone();
+        let line = |i: usize| raws[i].lines().next().unwrap_or_default().to_string();
+        assert_eq!(
+            line(0),
+            "POST /openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21 HTTP/1.1"
+        );
+        assert!(raws[0].to_ascii_lowercase().contains("api-key: key-az"));
+        assert_eq!(
+            line(1),
+            "POST /openai/deployments/gpt-4o/conversations?api-version=2024-10-21 HTTP/1.1"
+        );
+        assert_eq!(
+            line(2),
+            "GET /openai/deployments/gpt-4o/conversations/conv_1/items?api-version=2024-10-21&order=asc HTTP/1.1"
+        );
+    }
+
+    /// A configured header replaces a same-named default instead of
+    /// appending a second value, and `traceparent` still reaches upstream.
+    #[tokio::test]
+    async fn test_provider_header_replaces_default_and_keeps_traceparent() {
+        let rec_a = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let aa =
+            spawn_raw_recording_upstream(vec![http_json("200 OK", MSG_OK)], rec_a.clone()).await;
+        let mut pa = test_provider("a1", aa, ApiFormat::Anthropic);
+        pa.tuning.upstream = upstream_from(
+            serde_json::json!({"headers": {"anthropic-version": "2099-01-01", "Accept": "text/plain"}}),
+            ApiFormat::Anthropic,
+        );
+        let (proxy, _s) = spawn_messages_proxy(vec![pa], vec![]).await;
+        let res = reqwest::Client::new()
+            .post(format!("http://{}/v1/messages", proxy))
+            .header("anthropic-version", "2023-06-01")
+            .header("accept", "application/json")
+            .header(
+                "traceparent",
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            )
+            .json(&messages_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let raw = rec_a.lock().await[0].clone();
+        assert_eq!(header_count(&raw, "anthropic-version"), 1, "got: {raw}");
+        assert_eq!(header_count(&raw, "accept"), 1, "got: {raw}");
+        let lower = raw.to_ascii_lowercase();
+        assert!(
+            lower.contains("anthropic-version: 2099-01-01"),
+            "got: {raw}"
+        );
+        assert!(lower.contains("accept: text/plain"), "got: {raw}");
+        assert!(
+            lower.contains("traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+            "got: {raw}"
+        );
+    }
+
+    /// By default client `x-*` headers pass through, but the ones oxllm
+    /// owns (its inbound key, routing hints, and the client's network path)
+    /// never reach a vendor.
+    #[tokio::test]
+    async fn test_default_passthrough_withholds_proxy_owned_headers() {
+        let rec = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let addr =
+            spawn_raw_recording_upstream(vec![http_json("200 OK", CHAT_OK)], rec.clone()).await;
+        let (proxy, _s) =
+            spawn_messages_proxy(vec![test_provider("r1", addr, ApiFormat::Openai)], vec![]).await;
+        let res = reqwest::Client::new()
+            .post(format!("http://{}/v1/chat/completions", proxy))
+            .header("x-client-trace", "abc")
+            .header("x-api-key", "inbound-secret")
+            .header("x-oxllm-model", "vm")
+            .header("x-forwarded-for", "203.0.113.9")
+            .header("x-real-ip", "203.0.113.9")
+            .json(&hdr_chat_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let raw = rec.lock().await[0].to_ascii_lowercase();
+        assert!(raw.contains("x-client-trace: abc"), "got: {raw}");
+        for blocked in ["x-api-key", "x-oxllm-model", "x-forwarded-for", "x-real-ip"] {
+            assert!(
+                !raw.contains(&format!("{blocked}:")),
+                "{blocked} leaked: {raw}"
+            );
+        }
+        assert!(!raw.contains("inbound-secret"), "got: {raw}");
+    }
+
+    /// `forward_client_headers` makes passthrough opt-in: exactly the
+    /// listed headers go upstream (an empty list sends none).
+    #[tokio::test]
+    async fn test_forward_client_headers_allowlist() {
+        let rec = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let addr = spawn_raw_recording_upstream(
+            vec![http_json("200 OK", CHAT_OK), http_json("200 OK", CHAT_OK)],
+            rec.clone(),
+        )
+        .await;
+        let mut listed = test_provider("r1", addr, ApiFormat::Openai);
+        listed.tuning.upstream = upstream_from(
+            serde_json::json!({"forward_client_headers": ["X-Keep", "user-agent"]}),
+            ApiFormat::Openai,
+        );
+        let (proxy, _s) = spawn_messages_proxy(vec![listed], vec![]).await;
+        let send = || async {
+            reqwest::Client::new()
+                .post(format!("http://{}/v1/chat/completions", proxy))
+                .header("x-keep", "yes")
+                .header("x-other", "no")
+                .header("user-agent", "ua-1")
+                .json(&hdr_chat_body())
+                .send()
+                .await
+                .unwrap()
+        };
+        assert_eq!(send().await.status(), 200);
+        let raw = rec.lock().await[0].to_ascii_lowercase();
+        assert!(raw.contains("x-keep: yes"), "got: {raw}");
+        assert!(raw.contains("user-agent: ua-1"), "got: {raw}");
+        assert!(!raw.contains("x-other"), "got: {raw}");
+
+        let rec2 = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let addr2 =
+            spawn_raw_recording_upstream(vec![http_json("200 OK", CHAT_OK)], rec2.clone()).await;
+        let mut none = test_provider("r2", addr2, ApiFormat::Openai);
+        none.tuning.upstream = upstream_from(
+            serde_json::json!({"forward_client_headers": []}),
+            ApiFormat::Openai,
+        );
+        let (proxy2, _s2) = spawn_messages_proxy(vec![none], vec![]).await;
+        let res = reqwest::Client::new()
+            .post(format!("http://{}/v1/chat/completions", proxy2))
+            .header("x-keep", "yes")
+            .json(&hdr_chat_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let raw = rec2.lock().await[0].to_ascii_lowercase();
+        assert!(!raw.contains("x-keep"), "got: {raw}");
     }
 
     #[tokio::test]
