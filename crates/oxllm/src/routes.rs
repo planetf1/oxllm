@@ -1726,21 +1726,13 @@ async fn proxy_request(
         };
 
         // Propagate tracing and accept headers if present. accept tells the
-        // upstream whether the client expects SSE or JSON, and x-* headers
-        // carry client-side tracing and debugging context.
+        // upstream whether the client expects SSE or JSON.
         for name in &["traceparent", "tracestate", "accept"] {
             if let Some(value) = headers.get(*name) {
                 req = req.header(*name, value.clone());
             }
         }
-        for (key, value) in headers.iter() {
-            if key.as_str().starts_with("x-") {
-                // Skip x-api-key: auth is set per-provider above.
-                if key.as_str() != "x-api-key" {
-                    req = req.header(key.clone(), value.clone());
-                }
-            }
-        }
+        req = apply_client_and_provider_headers(req, &selected.upstream, Some(&headers));
 
         debug!(
             "{} request routing to {} (attempt {})",
@@ -3232,7 +3224,8 @@ async fn discover_state_owner(
                     .upstream_timeout_secs
                     .unwrap_or(app_state.upstream_timeout_secs),
             ));
-        let res = with_provider_auth(req, provider.tuning.auth_header.as_ref(), &provider.api_key)
+        let req = with_provider_auth(req, provider.tuning.auth_header.as_ref(), &provider.api_key);
+        let res = apply_client_and_provider_headers(req, &provider.tuning.upstream, None)
             .send()
             .await;
         match res {
@@ -3466,6 +3459,7 @@ async fn forward_to_state_owner(
                 .unwrap_or(app_state.upstream_timeout_secs),
         ));
     req = with_provider_auth(req, provider.tuning.auth_header.as_ref(), &provider.api_key);
+    req = apply_client_and_provider_headers(req, &provider.tuning.upstream, None);
     if !body.is_empty() {
         req = req.header("Content-Type", "application/json").body(body);
     }
@@ -3624,6 +3618,42 @@ fn with_provider_auth(
         Some(name) => req.header(name, api_key),
         None => req.header("Authorization", format!("Bearer {api_key}")),
     }
+}
+
+/// Adds the headers a provider's configuration controls, after everything
+/// oxllm sets itself. In order:
+///
+/// 1. client headers, when the request carries any: the provider's
+///    `forward_client_headers` allowlist, or by default every `x-*` header
+///    except those oxllm owns (see [`is_proxy_owned_header`]);
+/// 2. the provider's static `headers`, applied with
+///    `RequestBuilder::headers`, which *replaces* a same-named header
+///    rather than appending, so the configured value is the only one sent.
+fn apply_client_and_provider_headers(
+    mut req: reqwest::RequestBuilder,
+    upstream: &oxllm_core::config::UpstreamHeaders,
+    client: Option<&HeaderMap>,
+) -> reqwest::RequestBuilder {
+    if let Some(client) = client {
+        let mut forwarded = HeaderMap::new();
+        for (name, value) in client.iter() {
+            let n = name.as_str();
+            let wanted = match &upstream.forward {
+                Some(list) => list.contains(name),
+                None => n.starts_with("x-"),
+            };
+            if wanted && !oxllm_core::config::is_proxy_owned_header(n) {
+                forwarded.append(name.clone(), value.clone());
+            }
+        }
+        if !forwarded.is_empty() {
+            req = req.headers(forwarded);
+        }
+    }
+    if !upstream.custom.is_empty() {
+        req = req.headers(upstream.custom.clone());
+    }
+    req
 }
 
 #[cfg(test)]
