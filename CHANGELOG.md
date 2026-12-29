@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Model metadata through `GET /v1/models`**: each listed model (virtual
+  models and aliases) now carries `context_length`, `max_output_tokens` and
+  optional `capabilities` (`tools`, `vision`, `reasoning`). OpenAI-compatible
+  clients (notably Hermes Agent) read these instead of falling back to their
+  own default context guess — a 1M-context Novita model served through oxllm
+  is now advertised at its real 1M window rather than being capped at 256K.
+  Values come from explicit
+  `[providers.model_metadata."model-id"]` configuration tables (which always
+  win) and from a cached background probe of each OpenAI-format provider's
+  own `/models` endpoint (refreshed every `server.model_metadata_refresh_secs`,
+  default 3600s; a failed probe keeps the previous values, and `0` disables
+  probing). A field is advertised only when every leaf candidate of the
+  route declares it — numeric values as the minimum, booleans as AND — so a
+  failover can never push a session past a context the route guaranteed.
+
 ## [0.1.40] - 2026-12-10
 
 ### Fixed

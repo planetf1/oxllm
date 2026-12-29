@@ -76,6 +76,12 @@ pub struct ServerConfig {
     /// of returning 400. `None` (default) keeps unknown models an error.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// How often (seconds) each OpenAI-format provider's `/models` endpoint is
+    /// re-probed for per-model metadata (context windows, capabilities) that
+    /// `GET /v1/models` advertises. `0` disables the probing entirely; only
+    /// explicit `model_metadata` tables are served then. Applies at startup.
+    #[serde(default = "default_model_metadata_refresh_secs")]
+    pub model_metadata_refresh_secs: u64,
 }
 
 /// Wire format a provider speaks. Requests only route to providers whose
@@ -101,6 +107,33 @@ impl ApiFormat {
     }
 }
 
+/// Explicit per-model metadata overrides for one provider, keyed by the
+/// provider's upstream model id. A field that is set here always wins over
+/// what the provider's own `/models` endpoint reports (or fails to report).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ModelMetadataOverride {
+    /// Maximum tokens (input + output) the model accepts in one request.
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    /// Maximum output tokens per request.
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    /// Supports tools / function calling.
+    #[serde(default)]
+    pub tools: Option<bool>,
+    /// Accepts image (vision) input.
+    #[serde(default)]
+    pub vision: Option<bool>,
+    /// Produces reasoning (thinking) output.
+    #[serde(default)]
+    pub reasoning: Option<bool>,
+}
+
+fn default_model_metadata_refresh_secs() -> u64 {
+    3600
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub name: String,
@@ -108,6 +141,21 @@ pub struct ProviderConfig {
     pub base_url: String,
     pub api_key: String,
     pub models: Vec<String>,
+    /// Explicit per-model metadata (context window, output cap, capabilities),
+    /// e.g.
+    /// ```toml
+    /// [[providers]]
+    /// name = "novita"
+    /// # ...
+    /// [providers.model_metadata."zai-org/glm-5.3-flash"]
+    /// context_length = 1048576
+    /// max_output_tokens = 131072
+    /// tools = true
+    /// ```
+    /// Keys must name models in this provider's `models` list. Every field is
+    /// optional; a set field overrides the cached upstream `/models` reading.
+    #[serde(default)]
+    pub model_metadata: HashMap<String, ModelMetadataOverride>,
     /// Optional per-provider timeout override (seconds) for connecting and
     /// receiving upstream headers. Falls back to `server.upstream_timeout_secs`.
     #[serde(default)]
@@ -459,6 +507,34 @@ impl Config {
                         "Provider '{}': auth_header '{}' is not a valid HTTP header name",
                         p.name, h
                     )));
+                }
+            }
+            // model_metadata keys must name models this provider serves, so a
+            // typo'd id cannot silently advertise metadata for nothing; and a
+            // declared window outside any plausible range is a rejected typo
+            // rather than a wrong guarantee served to clients.
+            for model in p.model_metadata.keys() {
+                if !p.models.contains(model) {
+                    return Err(OxllmError::ConfigLoad(format!(
+                        "Provider '{}': model_metadata key '{}' is not in its models list",
+                        p.name, model
+                    )));
+                }
+            }
+            for (model, meta) in &p.model_metadata {
+                for (field, value) in [
+                    ("context_length", meta.context_length),
+                    ("max_output_tokens", meta.max_output_tokens),
+                ] {
+                    if let Some(v) = value {
+                        if v == 0 || v > 10_000_000 {
+                            return Err(OxllmError::ConfigLoad(format!(
+                                "Provider '{}': model_metadata.{}.{} = {} is outside \
+                                 the accepted range (1..=10000000)",
+                                p.name, model, field, v
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -1196,6 +1272,75 @@ vm = [{ provider = "p", model = "m" }]
         config.server.default_model = Some("no-such-vm".to_string());
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("default_model"), "got: {}", err);
+    }
+
+    /// The `[providers.model_metadata."id"]` sub-table parses into the last
+    /// `[[providers]]` element, with quoted keys carrying the upstream ids.
+    #[test]
+    fn test_model_metadata_table_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[server]
+host = "127.0.0.1"
+port = 8080
+otel_endpoint = "http://127.0.0.1:4318"
+
+[[providers]]
+name = "novita"
+enabled = true
+base_url = "https://api.novita.ai/openai/v1/"
+api_key = "k"
+models = ["zai-org/glm-5.3-flash", "other/model"]
+
+[providers.model_metadata."zai-org/glm-5.3-flash"]
+context_length = 1048576
+max_output_tokens = 131072
+tools = true
+vision = false
+reasoning = true
+
+[virtual_models]
+vm = [{ provider = "novita", model = "zai-org/glm-5.3-flash" }]
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let meta = &config.providers[0].model_metadata["zai-org/glm-5.3-flash"];
+        assert_eq!(meta.context_length, Some(1048576));
+        assert_eq!(meta.max_output_tokens, Some(131072));
+        assert_eq!(meta.tools, Some(true));
+        assert_eq!(meta.vision, Some(false));
+        assert_eq!(meta.reasoning, Some(true));
+        // Default refresh interval, overridable.
+        assert_eq!(config.server.model_metadata_refresh_secs, 3600);
+    }
+
+    /// A metadata key naming a model the provider does not serve is a typo:
+    /// rejected instead of silently advertising nothing.
+    #[test]
+    fn test_validate_rejects_unknown_metadata_key() {
+        let mut config = minimal_config();
+        config.providers[0]
+            .model_metadata
+            .insert("wrong-id".to_string(), ModelMetadataOverride::default());
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("wrong-id"), "got: {}", err);
+    }
+
+    /// A declared window outside any plausible range is rejected.
+    #[test]
+    fn test_validate_rejects_implausible_metadata_value() {
+        let mut config = minimal_config();
+        config.providers[0]
+            .model_metadata
+            .insert("m".to_string(), ModelMetadataOverride::default());
+        config.providers[0]
+            .model_metadata
+            .get_mut("m")
+            .unwrap()
+            .context_length = Some(999_999_999_999);
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("context_length"), "got: {}", err);
     }
 
     #[test]

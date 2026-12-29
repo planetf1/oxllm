@@ -423,6 +423,7 @@ oxllm status
 | `circuit_base_cooldown_secs` | `60` | Base circuit-open cooldown; doubles per failure beyond the threshold. |
 | `rate_limit_fallback_secs` | `30` | Rate-limit cooldown when a 429 carries no `Retry-After`. |
 | `default_model` | — | Virtual model that serves requests naming an unknown model, instead of returning 400. |
+| `model_metadata_refresh_secs` | `3600` | How often each OpenAI-format provider's `/models` endpoint is re-probed for per-model metadata (context windows, output caps, capabilities) that `GET /v1/models` advertises. `0` disables probing; only explicit `model_metadata` tables are served then. A failed probe keeps the previous values. |
 
 ### Provider Definition
 
@@ -447,6 +448,23 @@ oxllm status
 | `auth_header` | OpenAI-format providers only: send `api_key` raw in this header instead of `Authorization: Bearer`, e.g. `auth_header = "X-Api-Key"` |
 | `circuit_failure_threshold` | Override the server-wide failure count before a circuit opens |
 | `circuit_base_cooldown_secs` | Override the server-wide base cooldown before a half-open probe |
+
+**Model metadata** (`[providers.model_metadata."model-id"]` sub-table after the provider): explicit per-model `context_length`, `max_output_tokens`, `tools`, `vision`, `reasoning`. Keys must name models in the provider's `models` list. Explicitly set fields always win over what the provider's own `/models` endpoint reports; a set field is advertised to OpenAI-compatible clients through `GET /v1/models`. Never invent values — a field the proxy cannot guarantee for the whole route (see below) is simply not advertised.
+
+```toml
+[[providers]]
+name = "novita"
+models = ["zai-org/glm-5.3-flash", "deepseek/deepseek-v3.2"]
+# ...
+[providers.model_metadata."zai-org/glm-5.3-flash"]
+context_length = 1048576
+max_output_tokens = 131072
+tools = true
+```
+
+Without explicit tables, OpenAI-format providers are probed on their own `/models` endpoint (Novita, OpenAI-compatible gateways, vLLM, oMLX publish context windows there) and the readings are cached in memory, refreshed every `model_metadata_refresh_secs`. Anthropic-format providers carry no such fields in their `/models`, so they need explicit tables to advertise anything.
+
+`GET /v1/models` reports each virtual model (and alias) with `context_length`, `max_output_tokens` and a `capabilities` object — but only what the route *guarantees*: a field appears only when every leaf candidate of the chain declares it, numeric values as the minimum (any candidate may take the request, so the smallest window is the honest bound) and booleans as AND. A mixed local+remote route backed by an unknown-context provider therefore advertises nothing, rather than a value a failover could break. This is what clients like Hermes Agent read instead of falling back to their own default context guess.
 
 ### Virtual Models (Fallback Chains)
 

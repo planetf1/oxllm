@@ -617,7 +617,7 @@ impl Counters {
 
     pub fn ewma_ttft_ms(&self) -> Option<f64> {
         let v = self.ewma_ttft_us.load(Ordering::Relaxed);
-        (v > 0).then(|| v as f64 / 1000.0)
+        (v > 0).then_some(v as f64 / 1000.0)
     }
 }
 
@@ -794,6 +794,14 @@ pub struct AppState {
     /// reloads like session affinity so a reload does not force every live
     /// session to re-classify and pay a prompt-cache switch.
     pub decision_memory: Arc<DecisionMemory>,
+    /// Explicit administrator-declared per-model metadata, provider name ->
+    /// upstream model id -> metadata (from `[providers.<n>.model_metadata]`).
+    /// Config-derived, rebuilt per reload.
+    pub model_metadata_config: HashMap<String, HashMap<String, crate::metadata::ModelMeta>>,
+    /// Cached upstream `/models` metadata readings, shared across reloads so
+    /// an upstream that is temporarily unreachable keeps serving the last
+    /// known values. Written only by the background refresh task.
+    pub model_metadata_upstream: Arc<std::sync::RwLock<crate::metadata::UpstreamMetaStore>>,
 }
 
 /// How a virtual model picks among its healthy candidates.
@@ -1287,6 +1295,48 @@ impl AppState {
         candidates.sort_by_key(|c| c.priority.unwrap_or(u32::MAX));
         candidates
     }
+
+    /// Merged metadata for one leaf (provider, upstream model): the explicit
+    /// `[providers.<n>.model_metadata]` fields win, the cached upstream
+    /// `/models` reading fills the gaps. Unknown everywhere yields an empty
+    /// (all-`None`) value, which `/v1/models` leaves out.
+    pub fn model_meta(&self, provider: &str, model: &str) -> crate::metadata::ModelMeta {
+        let config = self
+            .model_metadata_config
+            .get(provider)
+            .and_then(|m| m.get(model))
+            .cloned()
+            .unwrap_or_default();
+        let upstream = self
+            .model_metadata_upstream
+            .read()
+            .ok()
+            .and_then(|store| {
+                store
+                    .get(&(provider.to_string(), model.to_string()))
+                    .cloned()
+            })
+            .unwrap_or_default();
+        config.merge_under_config(&upstream)
+    }
+
+    /// The metadata a virtual model guarantees to clients, folded over its
+    /// leaf candidates: numeric fields as the minimum, booleans as AND, and a
+    /// field is advertised only when every candidate declares it (any
+    /// candidate in the chain may take the request, so an unknown or smaller
+    /// window voids a larger guarantee). Empty (all-`None`) when nothing is
+    /// known or the model has no leaf targets.
+    pub fn virtual_model_meta(&self, virtual_model: &str) -> crate::metadata::ModelMeta {
+        let candidates = self.resolve_candidates(virtual_model);
+        if candidates.is_empty() {
+            return crate::metadata::ModelMeta::default();
+        }
+        crate::metadata::ModelMeta::aggregate(
+            candidates
+                .iter()
+                .map(|c| self.model_meta(&c.provider.name, &c.model)),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1508,6 +1558,8 @@ mod affinity_tests {
             response_affinity: Default::default(),
             decisions: HashMap::new(),
             decision_memory: Arc::new(DecisionMemory::default()),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::new(),
             upstream_timeout_secs: 5,
             server: ServerConfig {
@@ -1527,6 +1579,7 @@ mod affinity_tests {
                 rate_limit_fallback_secs: 30,
                 shutdown_timeout_secs: 30,
                 max_body_bytes: 64 * 1024 * 1024,
+                model_metadata_refresh_secs: 3600,
                 watch_config: false,
                 request_log_capacity: 0,
                 default_model: None,

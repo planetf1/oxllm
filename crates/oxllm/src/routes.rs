@@ -41,6 +41,18 @@ const MAX_RETRY_PASSES: u8 = 1;
 /// Pause before that retry pass, long enough for a burst to clear.
 const RETRY_BACKOFF: Duration = Duration::from_millis(750);
 
+/// Per-model capability flags, served only when known (every leaf of the
+/// route declares them). OpenAI clients ignore the object.
+#[derive(Serialize)]
+struct ModelCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<bool>,
+}
+
 #[derive(Serialize)]
 struct ModelObject {
     id: String,
@@ -53,6 +65,44 @@ struct ModelObject {
     kind: &'static str,
     display_name: String,
     created_at: &'static str,
+    /// Guaranteed context window (tokens) for this route: only advertised
+    /// when every backing candidate declares one, as their minimum.
+    /// OpenAI-compatible clients (notably Hermes Agent) read this instead of
+    /// falling back to their own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_length: Option<u64>,
+    /// Guaranteed maximum output tokens, same min/known-everywhere rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<ModelCapabilities>,
+}
+
+impl ModelObject {
+    fn new(id: &str, owned_by: &'static str, meta: oxllm_core::metadata::ModelMeta) -> Self {
+        let capabilities =
+            if meta.tools.is_none() && meta.vision.is_none() && meta.reasoning.is_none() {
+                None
+            } else {
+                Some(ModelCapabilities {
+                    tools: meta.tools,
+                    vision: meta.vision,
+                    reasoning: meta.reasoning,
+                })
+            };
+        ModelObject {
+            id: id.to_string(),
+            object: "model",
+            created: 1717070400, // May 30, 2026 constant
+            owned_by,
+            kind: "model",
+            display_name: id.to_string(),
+            created_at: MODEL_CREATED_AT,
+            context_length: meta.context_length,
+            max_output_tokens: meta.max_output_tokens,
+            capabilities,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -78,18 +128,24 @@ pub async fn list_models(State(app_state): State<Arc<AppState>>) -> impl IntoRes
 
         // A decision virtual model has no targets of its own; it is listed
         // when its fallback chain (the one chain it can always reach) is
-        // healthy.
-        let targets = if let Some(runtime) = app_state.decisions.get(vm_name) {
+        // healthy, and its metadata describes that same chain.
+        let effective_vm: &String = if let Some(runtime) = app_state.decisions.get(vm_name) {
             runtime
                 .outcomes
                 .get(&runtime.fallback_outcome)
-                .and_then(|vm| app_state.virtual_models.get(vm))
-                .unwrap_or(targets)
+                .filter(|vm| app_state.virtual_models.contains_key(*vm))
+                .unwrap_or(vm_name)
         } else {
-            targets
+            vm_name
         };
 
-        for target in targets {
+        let effective_targets = app_state
+            .virtual_models
+            .get(effective_vm)
+            .map(Vec::as_slice)
+            .unwrap_or(targets);
+
+        for target in effective_targets {
             if let Some(provider) = app_state
                 .providers
                 .iter()
@@ -116,34 +172,20 @@ pub async fn list_models(State(app_state): State<Arc<AppState>>) -> impl IntoRes
         }
 
         if is_healthy {
-            data.push(ModelObject {
-                id: vm_name.clone(),
-                object: "model",
-                created: 1717070400, // May 30, 2026 constant
-                owned_by: "oxllm-virtual",
-                kind: "model",
-                display_name: vm_name.clone(),
-                created_at: MODEL_CREATED_AT,
-            });
+            let meta = app_state.virtual_model_meta(effective_vm);
+            data.push(ModelObject::new(vm_name, "oxllm-virtual", meta));
         }
     }
 
     // Alias names ride along with their (healthy) target virtual models, so
     // unmodified OpenAI clients can discover and use the names they were
-    // built with.
+    // built with. Their metadata is the target's: the alias routes to it.
     let mut aliases: Vec<(&String, &String)> = app_state.aliases.iter().collect();
     aliases.sort();
     for (alias, vm) in aliases {
         if data.iter().any(|m| m.id == *vm) {
-            data.push(ModelObject {
-                id: alias.clone(),
-                object: "model",
-                created: 1717070400, // May 30, 2026 constant
-                owned_by: "oxllm-alias",
-                kind: "model",
-                display_name: alias.clone(),
-                created_at: MODEL_CREATED_AT,
-            });
+            let meta = app_state.virtual_model_meta(vm);
+            data.push(ModelObject::new(alias, "oxllm-alias", meta));
         }
     }
 

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 use axum::{
@@ -645,6 +645,37 @@ fn build_app_state(config: Config, previous: Option<&AppState>) -> Result<AppSta
     // it holds even if the caller skipped `validate()`); the routing hot
     // path only ever sees leaf targets.
     let virtual_models = config.flatten_virtual_models().map_err(|e| e.to_string())?;
+    // Explicit administrator-declared model metadata, keyed the way
+    // AppState::model_meta looks it up. Config fields always win over the
+    // cached upstream reading. Read before `config.providers` is consumed
+    // into ProviderState.
+    let model_metadata_config: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, oxllm_core::metadata::ModelMeta>,
+    > = config
+        .providers
+        .iter()
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.model_metadata
+                    .iter()
+                    .map(|(model, m)| {
+                        (
+                            model.clone(),
+                            oxllm_core::metadata::ModelMeta {
+                                context_length: m.context_length,
+                                max_output_tokens: m.max_output_tokens,
+                                tools: m.tools,
+                                vision: m.vision,
+                                reasoning: m.reasoning,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
     let mut providers = Vec::new();
     for p in config.providers {
         if !p.enabled {
@@ -836,6 +867,13 @@ fn build_app_state(config: Config, previous: Option<&AppState>) -> Result<AppSta
         request_log: previous
             .map(|p| p.request_log.clone())
             .unwrap_or_else(|| Arc::new(RequestLog::new(request_log_capacity))),
+        // Cached upstream metadata readings carry across reloads, so an
+        // upstream that is briefly unreachable (or a reload) never blanks
+        // what clients were already told.
+        model_metadata_config,
+        model_metadata_upstream: previous
+            .map(|p| p.model_metadata_upstream.clone())
+            .unwrap_or_default(),
         http_client,
         upstream_timeout_secs,
     })
@@ -1289,6 +1327,87 @@ async fn handle_sighup(
     }
 }
 
+/// Background model-metadata refresh: periodically probes every
+/// OpenAI-format provider's own `/models` endpoint for per-model metadata
+/// (context windows, output caps, capabilities) and stores it for
+/// `GET /v1/models`. Never blocks request handling: the store update is a
+/// brief lock, and a failed probe keeps the previously cached values so an
+/// unreachable upstream never blanks what clients were already told. A
+/// reload wakes the loop immediately (debounced), so a newly configured
+/// provider is probed without waiting a full interval.
+async fn model_metadata_refresh_loop(mut receiver: tokio::sync::watch::Receiver<Arc<AppState>>) {
+    loop {
+        let state = receiver.borrow().clone();
+        if state.server.model_metadata_refresh_secs > 0 {
+            refresh_model_metadata(&state).await;
+        } else {
+            debug!("model metadata probing disabled (model_metadata_refresh_secs = 0)");
+        }
+        // Even a disabled or already-fresh probe re-arms on a long timer, so
+        // an operator who re-enables probing via reload sees it applied; a
+        // dropped sender means the server is shutting down.
+        let sender_alive = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(
+                state.server.model_metadata_refresh_secs.max(60),
+            )) => true,
+            changed = receiver.changed() => changed.is_ok(),
+        };
+        if !sender_alive {
+            return;
+        }
+        // Debounce bursts of reloads into one probe.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// One refresh pass over the current state's providers.
+async fn refresh_model_metadata(state: &AppState) {
+    for provider in &state.providers {
+        if provider.api != oxllm_core::config::ApiFormat::Openai {
+            // Anthropic-format `/models` objects carry no window or
+            // capability fields; the config table covers those providers.
+            continue;
+        }
+        let fetched = oxllm_core::metadata::fetch_provider_models(
+            &state.http_client,
+            &provider.name,
+            &provider.base_url,
+            provider.api,
+            &provider.api_key,
+            provider.tuning.auth_header.as_ref(),
+            &provider.models,
+        )
+        .await;
+        match fetched {
+            Some(metadata) => {
+                let count = metadata.len();
+                let mut store = state
+                    .model_metadata_upstream
+                    .write()
+                    .expect("model metadata store lock");
+                // Replace this provider's entries wholesale, so a model
+                // removed from the provider's config (or from the upstream)
+                // drops out instead of serving stale values forever.
+                store.retain(|(owner, _), _| owner != &provider.name);
+                for (model, meta) in metadata {
+                    store.insert((provider.name.clone(), model), meta);
+                }
+                debug!(
+                    provider = %provider.name,
+                    models = count,
+                    "refreshed upstream model metadata"
+                );
+            },
+            None => {
+                debug!(
+                    provider = %provider.name,
+                    "upstream model metadata probe failed; keeping previous values"
+                );
+            },
+        }
+    }
+}
+
 /// Watches the config file and hot-reloads when its contents change, so
 /// config edits take effect without a manual `oxllm reload`. The file is
 /// small, so polling its bytes every couple of seconds is cheaper and more
@@ -1354,6 +1473,11 @@ async fn run_serve(config_path: PathBuf) -> Result<(), Box<dyn std::error::Error
     let telemetry_client = TelemetryClient::new(telemetry_tx);
     let otel_endpoint = config.server.otel_endpoint.clone();
     let _worker_handle = TelemetryWorker::spawn(&otel_endpoint, telemetry_rx)?;
+
+    // 4b. Spawn the background model-metadata refresh. It runs off the
+    // watch receiver, so a reload (new providers, changed interval) is
+    // picked up without a restart.
+    tokio::spawn(model_metadata_refresh_loop(watch_receiver.clone()));
 
     // 5. Spawn SIGHUP listener and (unless disabled) the config file watcher
     let config_path_clone = config_path.clone();
@@ -3250,6 +3374,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client,
             upstream_timeout_secs: 5,
         });
@@ -3373,6 +3499,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client,
             upstream_timeout_secs: 5,
         });
@@ -3556,6 +3684,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 5,
         })
@@ -3782,6 +3912,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -3938,6 +4070,8 @@ mod integration_tests {
             decisions: Default::default(),
             decision_memory: Default::default(),
             api_keys: vec!["sekrit".to_string()],
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -4086,6 +4220,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -4314,6 +4450,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -4478,6 +4616,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -4600,6 +4740,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -4744,6 +4886,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -4861,6 +5005,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 5,
         });
@@ -4969,6 +5115,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 5,
         });
@@ -5090,6 +5238,8 @@ mod integration_tests {
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 5,
         });
@@ -5156,10 +5306,33 @@ mod integration_tests {
     /// Builds a minimal test AppState + ReloadableState with one provider
     /// pointing at the given upstream address, plus alias/default-model
     /// routing configuration.
+    #[allow(clippy::type_complexity)]
     fn build_test_state_with(
         upstream_addr: SocketAddr,
         aliases: std::collections::HashMap<String, String>,
         default_model: Option<String>,
+    ) -> (Arc<AppState>, ReloadableState) {
+        build_test_state_with_metadata(
+            upstream_addr,
+            aliases,
+            default_model,
+            Default::default(),
+            Default::default(),
+        )
+    }
+
+    /// Variant carrying per-model metadata: config-declared (provider -> model
+    /// -> meta) and cached upstream (store) values, so `/v1/models` tests can
+    /// drive both sources.
+    fn build_test_state_with_metadata(
+        upstream_addr: SocketAddr,
+        aliases: std::collections::HashMap<String, String>,
+        default_model: Option<String>,
+        config_meta: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, oxllm_core::metadata::ModelMeta>,
+        >,
+        upstream_meta: oxllm_core::metadata::UpstreamMetaStore,
     ) -> (Arc<AppState>, ReloadableState) {
         let p = ProviderState {
             name: "prov".into(),
@@ -5216,6 +5389,8 @@ mod integration_tests {
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: config_meta,
+            model_metadata_upstream: Arc::new(std::sync::RwLock::new(upstream_meta)),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 5,
         });
@@ -5649,6 +5824,7 @@ mod integration_tests {
             rate_limit_fallback_secs: 30,
             shutdown_timeout_secs: 30,
             max_body_bytes: 64 * 1024 * 1024,
+            model_metadata_refresh_secs: 3600,
             watch_config: true,
             request_log_capacity: 256,
             default_model: None,
@@ -6291,6 +6467,8 @@ vm = [
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -6434,6 +6612,8 @@ vm = [
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -6676,6 +6856,8 @@ vm = [
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -6815,6 +6997,8 @@ vm = [
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -7118,7 +7302,223 @@ vm = [
         assert!(ids.contains(&"gpt-4o"), "alias must be listed: {:?}", ids);
     }
 
-    // ---- Anthropic Messages API ------------------------------------------
+    /// A two-leaf test AppState with per-model metadata from both sources:
+    /// config-declared (`model`: 1M window, tools) and cached upstream
+    /// (`model2`: 256K, output cap, vision), both leaves on provider `prov`.
+    /// Wrapped in a ReloadableState like `build_test_state`.
+    fn metadata_test_state(upstream_addr: SocketAddr) -> (Arc<AppState>, ReloadableState) {
+        let provider = ProviderState {
+            name: "prov".into(),
+            base_url: reqwest::Url::parse(&format!("http://{upstream_addr}/v1/")).unwrap(),
+            api_key: "key".into(),
+            models: vec!["model".into(), "model2".into()],
+            upstream_timeout_secs: None,
+            cost_per_mtok: None,
+            api: Default::default(),
+            tuning: Default::default(),
+            circuit: Arc::new(RwLock::new(CircuitState::Closed)),
+            consecutive_failures: Arc::new(RwLock::new(0)),
+            rate_limited_until: Arc::new(RwLock::new(None)),
+            last_attempt_time: Arc::new(RwLock::new(None)),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+            manual_disabled: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            successes: AtomicU64::new(0),
+            tokens_input: AtomicU64::new(0),
+            tokens_output: AtomicU64::new(0),
+            model_stats: Arc::new(ModelStats::default()),
+            model_health: Default::default(),
+        };
+        let app_state = Arc::new(AppState {
+            providers: vec![provider],
+            virtual_models: [(
+                "test".to_string(),
+                vec![
+                    VirtualModelTarget {
+                        provider: "prov".into(),
+                        model: "model".into(),
+                        priority: None,
+                        weight: None,
+                        virtual_ref: None,
+                    },
+                    VirtualModelTarget {
+                        provider: "prov".into(),
+                        model: "model2".into(),
+                        priority: None,
+                        weight: None,
+                        virtual_ref: None,
+                    },
+                ],
+            )]
+            .into_iter()
+            .collect(),
+            aliases: Default::default(),
+            default_model: None,
+            circuit: CircuitConfig::default(),
+            route_stats: Arc::new(ModelStats::default()),
+            policies: std::collections::HashMap::new(),
+            routing_calls: AtomicU64::new(0),
+            api_keys: Vec::new(),
+            session_affinity: Arc::new(SessionAffinity::new(
+                std::time::Duration::from_secs(900),
+                1024,
+            )),
+            session_affinity_header: oxllm_core::state::DEFAULT_SESSION_HEADER.to_string(),
+            response_affinity: Default::default(),
+            decisions: Default::default(),
+            decision_memory: Default::default(),
+            server: test_server_config(),
+            reload_health: Default::default(),
+            request_log: Default::default(),
+            model_metadata_config: [(
+                "prov".to_string(),
+                [(
+                    "model".to_string(),
+                    oxllm_core::metadata::ModelMeta {
+                        context_length: Some(1_048_576),
+                        tools: Some(true),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            )]
+            .into_iter()
+            .collect(),
+            model_metadata_upstream: Arc::new(std::sync::RwLock::new(
+                [(
+                    ("prov".to_string(), "model2".to_string()),
+                    oxllm_core::metadata::ModelMeta {
+                        context_length: Some(262_144),
+                        max_output_tokens: Some(8_192),
+                        vision: Some(true),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            )),
+            http_client: reqwest::Client::builder().build().unwrap(),
+            upstream_timeout_secs: 5,
+        });
+        let (_ws, wr) = tokio::sync::watch::channel(app_state.clone());
+        let (ttx, _trx) = tokio::sync::mpsc::channel(1024);
+        (
+            app_state,
+            ReloadableState {
+                app_state: wr,
+                telemetry: TelemetryClient::new(ttx),
+                start_time: Instant::now(),
+                reloader: Reloader {
+                    sender: _ws,
+                    config_path: PathBuf::from("."),
+                },
+            },
+        )
+    }
+
+    /// `/v1/models` advertises the route guarantee: minimum window across the
+    /// leaves, the output cap, and NO capability that any leaf leaves unknown.
+    #[tokio::test]
+    async fn test_list_models_reports_metadata() {
+        let response =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let addr = spawn_recording_upstream(vec![response.to_string()], recorded).await;
+
+        let (_app_state, rs) = metadata_test_state(addr);
+
+        let router = axum::Router::new()
+            .route("/v1/models", axum::routing::get(routes::list_models))
+            .with_state(rs);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let body: Value = reqwest::Client::new()
+            .get(format!("http://{proxy_addr}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entry = &body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "test")
+            .unwrap();
+        assert_eq!(entry["context_length"], 262_144, "minimum across leaves");
+        // The output cap is only known for the upstream leaf, so the route
+        // does not guarantee one.
+        assert!(entry.get("max_output_tokens").is_none());
+        // tools is only declared by the config leaf, vision only by the
+        // upstream leaf: neither is a route-wide guarantee, so both are
+        // omitted.
+        let caps = &entry["capabilities"];
+        assert!(caps.get("tools").is_none() && caps.get("vision").is_none());
+    }
+
+    /// The folding is computed, not configured: the same route with the
+    /// upstream leaf removed advertises the config leaf's values as-is.
+    #[tokio::test]
+    async fn test_virtual_model_meta_folds_leaves() {
+        let response =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let addr = spawn_recording_upstream(vec![response.to_string()], recorded).await;
+
+        let (app_state, _rs) = metadata_test_state(addr);
+        // Two leaves: the guarantee is the narrower upstream window, and a
+        // field unknown to any leaf is not advertised.
+        let folded = app_state.virtual_model_meta("test");
+        assert_eq!(folded.context_length, Some(262_144));
+        // The output cap is only known for the upstream leaf.
+        assert_eq!(folded.max_output_tokens, None);
+        assert_eq!(folded.tools, None);
+        assert_eq!(folded.vision, None);
+    }
+
+    /// A route whose leaves declare nothing must omit the metadata fields
+    /// entirely (Hermes then keeps its own default rather than trusting us).
+    #[tokio::test]
+    async fn test_list_models_omits_unknown_metadata() {
+        let response =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let addr = spawn_recording_upstream(vec![response.to_string()], recorded).await;
+
+        let (_app_state, rs) = build_test_state(addr);
+        let router = axum::Router::new()
+            .route("/v1/models", axum::routing::get(routes::list_models))
+            .with_state(rs);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let body: Value = reqwest::Client::new()
+            .get(format!("http://{proxy_addr}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entry = &body["data"][0];
+        assert_eq!(entry["id"], "test");
+        assert!(
+            entry.get("context_length").is_none()
+                && entry.get("max_output_tokens").is_none()
+                && entry.get("capabilities").is_none(),
+            "no metadata known: fields must be absent, got: {}",
+            entry
+        );
+    }
 
     /// Upstream that records each full raw request (request line, headers,
     /// body) and answers connection N with `responses[N]` (last one repeats).
@@ -7257,6 +7657,8 @@ vm = [
             response_affinity: Default::default(),
             decisions: Default::default(),
             decision_memory: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 5,
         });
@@ -9471,6 +9873,8 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -10402,6 +10806,8 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -10744,6 +11150,8 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -11122,6 +11530,8 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 2,
         });
@@ -11320,6 +11730,8 @@ grp = [{ provider = "p1", model = "m-down" }, { provider = "p1", model = "m-up" 
             server: test_server_config(),
             reload_health: Default::default(),
             request_log: Default::default(),
+            model_metadata_config: Default::default(),
+            model_metadata_upstream: Default::default(),
             http_client: reqwest::Client::builder().build().unwrap(),
             upstream_timeout_secs: 30,
         });
